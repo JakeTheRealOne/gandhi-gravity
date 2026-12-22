@@ -14,6 +14,7 @@ This file records what has actually been implemented, the decisions behind it, a
   * `gofmt -l packages` (must print nothing)
 * `packages/cli/go.mod` carries `replace .../packages/vault => ../vault` and `packages/daemon/go.mod` carries `replace .../packages/proto => ../proto` so modules resolve without a remote.
 * **Proto codegen:** proto files must live at `packages/proto/<proto package path>/...` (e.g. `package gandhi.vault.v1` ↔ `gandhi/vault/v1/vault.proto`) or `buf lint` fails. From `packages/proto`: `buf lint && buf generate` (requires `buf` on PATH, plus `protoc-gen-go` and `protoc-gen-connect-go` in `GOPATH/bin`). Generates Go messages plus Connect service stubs for every service; TypeScript bindings are deferred until a TS package consumes the proto.
+* JSON Schema contracts live under `packages/proto/schemas/` (currently `models.schema.json`); they are hand-maintained and mirrored by Go validation/tests (no JSON-schema runtime dependency).
 
 ---
 
@@ -75,7 +76,7 @@ This file records what has actually been implemented, the decisions behind it, a
 * **Transcripts:** roles `user|assistant|system|tool` (lowercased), text non-empty valid UTF-8 ≤ 16 MiB, append assigns sequential `index`; read returns `[]` when no file exists. `shortcut:` in `transcript.go` — append/index assumes a single local writer per conversation (O_APPEND); revisit if multiple daemons write the same thread.
 * **Service headers:** `NewConversationHTTPHandler` accepts only `POST` (405), requires `x-gandhi-csrf-token` matching the configured token via SHA-256 constant-time compare (403, including when the configured token is empty), `Connect-Protocol-Version: 1` (400), and `Content-Type: application/json` (415). Responses are Connect unary JSON (camelCase protojson). Store sentinel errors map to Connect codes: not-found family → `NotFound`, invalid input → `InvalidArgument`, anything else → generic `Internal` (no internal paths leaked).
 * **Shared store:** every operation reads/writes the SQLite file directly, so separate `Store`/handler instances (and processes) immediately see each other's changes. No separate per-surface databases.
-* **Cost summary** columns exist (`input_tokens`, `output_tokens`, `cached_tokens`, `total_usd`) but are zero until the token/cost ledger slice wires them.
+* **Cost summary** columns (`input_tokens`, `output_tokens`, `cached_tokens`, `total_usd`) are aggregated by `RecordUsage` from the cost ledger (PRD-OSS-004, commit `f9a1649`).
 
 **Tests:**
 * `packages/daemon/store_test.go` — default data dir, project/conversation lifecycle, title-lock rule, annotations, validation, transcript JSONL + permissions + corrupt detection, delete cleanup, project-detach FK, filters/parent/archive/tags, multi-page keyset pagination, two instances sharing the store, concurrent writers across two stores.
@@ -87,7 +88,44 @@ This file records what has actually been implemented, the decisions behind it, a
 * Artifact content CRUD under `brain/<id>/` (PRD-CAP-008); only the brain dir lifecycle exists here.
 * Orphaned shadow-checkpoint cleanup on conversation delete (PRD-CAP-005 checkpoints don't exist yet).
 * TypeScript proto bindings for the UI/remote client.
-* `run_state` stays `idle`; no agent runtime yet to transition it or populate `cost_summary`.
+* `run_state` stays `idle`; no agent runtime yet to transition it. Cost summary is populated by the ledger (PRD-OSS-004 below).
+
+### PRD-MOD-001 + PRD-OSS-004 — Model Registry, Provider Adapters & PAYG Cost Ledger (2026-12-22, commit `f9a1649`)
+
+**Shipped:**
+* `packages/proto/schemas/models.schema.json` — JSON Schema (2020-12) contract for `models.json` (FSD §1.4). No runtime schema validator dependency; Go validation mirrors it and tests cover the rules.
+* `packages/vault/chat.go`, `chat_openai.go`, `chat_anthropic.go` — normalized chat adapters + `Vault.Chat(ctx, keyID, ChatRequest)`.
+* `packages/vault/catalog.go` — `Vault.ListCatalog(ctx, keyID)` for provider model discovery.
+* `packages/daemon/models.go` — `ModelRegistry` over `~/.gandhi-gravity/config/models.json` (+ `CatalogLister` interface, catalog sync).
+* `packages/daemon/ledger.go` + `store.go` wiring — `cost_ledger.sqlite` ledger and conversation `cost_summary` aggregation.
+* Tests: `packages/vault/chat_test.go`, `packages/vault/catalog_test.go`, `packages/daemon/models_test.go`, `packages/daemon/ledger_test.go`.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Adapters implemented:** OpenAI Chat Completions wire format (`POST <base>/chat/completions`) for `openai`, `openrouter`, `openai-compatible`, `deepseek`, `groq`, `mistral`, `together`, `fireworks`, `xai`, `ollama`, `lmstudio`, `vllm`; Anthropic Messages (`POST <base>/messages`). Unsupported chat adapters (return `ErrUnsupportedAdapter`): `google-genai`, `azure-foundry`, `vertex-ai`, `aws-bedrock`, `litert-lm`. Disabled keys return `ErrKeyDisabled` (both Chat and ListCatalog).
+* **Secrets at call time:** each `Chat` / `ListCatalog` reloads the vault entry by `keyId`, so key rotation/enable-disable apply on the next call without reopening. Auth headers are applied by `applyAuthHeaders`: spec default headers → key custom headers → auth header last. Responses and `ProviderError` never include secrets or raw non-JSON error bodies; error JSON message/code are sanitized and truncated.
+* **HTTP safety:** adapters reuse the vault client, ensure a 2-minute timeout when the default 15s probe timeout is in use, and never follow redirects by default (same `CheckRedirect` as TestKey); an injected `Options.HTTPClient` owns its redirect policy. Request validation (`validateChatRequest`): model non-empty/no whitespace, roles `system|user|assistant`, non-empty UTF-8 content ≤ 16 MiB, temp 0–2, topP 0–1, ≤ 8 stop sequences, efforts `minimal..max`, thinking budget ≤ 1M.
+* **Request mapping:** OpenAI family sends `model`, `messages`, `max_tokens`, `temperature`, `top_p`, `stop`, `reasoning_effort` (when set); Anthropic concatenates system messages with `\n\n`, requires `maxOutputTokens > 0`, maps `ThinkingBudgetTokens > 0` to `thinking:{type:"enabled",budget_tokens}`. Not yet: streaming, tool calls, vision parts, OpenAI-family thinking budgets, effort→budget mapping for Anthropic.
+* **Normalized `Usage` semantics (cost critical):** `InputTokens` = **uncached** input; `CacheReadTokens` and `CacheWriteTokens` separate; `OutputTokens` includes `ReasoningTokens` (subset, not re-billed). OpenAI: `uncached = prompt_tokens - cached_tokens - cache_write_tokens` (clamped ≥0), reasoning from `completion_tokens_details.reasoning_tokens`, cost from OpenRouter `usage.cost` if valid. Anthropic: `input_tokens` as-is, cache read/creation fields, reasoning token count 0 (thinking text returned in `ChatResponse.Reasoning`). `ChatResponse` = `Text`, `Reasoning`, `StopReason`, `Usage`, optional `ReportedCostUSD`.
+* **Catalog:** `GET <base>/models` with the key's auth; OpenAI-compatible responses parse `data[].id/name/context_length/top_provider.max_completion_tokens`; OpenRouter pricing strings/numbers are **per token** in the wire format and converted to USD per 1M (`×1e6`): `prompt`, `completion`, `input_cache_read`, `input_cache_write`; capabilities from `supported_parameters` (`tools`, `response_format`/`structured_outputs`) and `architecture.input_modalities` (`image`); Anthropic parses `data[].id/display_name`. Results sorted by slug. `ErrUnsupportedAdapter` for providers without catalog support.
+* **`models.json` registry:** default when file missing is `{autoRouter:{enabled:true,slots:{}},models:[]}`. Strict decode (`DisallowUnknownFields`, trailing data rejected); atomic 0600 writes; validation errors are `ErrInvalidInput`, malformed JSON/unknown fields `ErrCorrupt`. Profile validation: `id` non-empty with `/` and no whitespace, `label`, known `providerAdapter` (`vault.KnownProviders()`), optional UUID `vaultKeyId`, `modelSlug`, contexts 0–10M with effective ≤ hardware, maxOutput ≤ effective when both >0, temp/topP/topK ranges, ≤8 stop seqs, `customHeaders` **must be empty** (secrets belong in the vault key), thinking mode ∈ {`""`,`off`,`effort_level`,`token_budget`}, efforts allowed with default included in supported, token_budget needs budget >0, pricing finite ≥0. Unique model IDs.
+* **Auto router config (`autoRouter`):** slots limited to `fast`, `coding`, `reasoning`, `localPrivate`; non-empty slot values must reference an existing model ID; `fallbackOrder` lists unique slot names. Deleting a model referenced by a slot returns `ErrModelInUse`.
+* **Catalog sync:** `ModelRegistry.SyncCatalog(ctx, listers, providerAdapter, vaultKeyID)` creates profiles with ID `<providerAdapter>/<slug>` and only **adds unseen IDs** — existing profiles (including user edits) are never overwritten, so overrides survive re-sync. No file is written when nothing was added. `shortcut:` concurrent `models.json` edits are last-writer-wins across processes.
+* **Cost ledger:** `cost_ledger.sqlite` (schema version 1) table `ledger_entries` with token counts, `cost_usd`, `cost_source` (`estimated|reported`), optional `reported_cost_usd`, `created_at`, indexes on `created_at` and `(conversation_id, created_at)`. `ComputeCostUSD` = `(input*inputPrice + output*outputPrice + cacheRead*cacheReadPrice + cacheWrite*cacheWritePrice) / 1e6`; reasoning is not added separately. `RecordUsage` uses provider-reported USD when supplied (`cost_source=reported`), otherwise the estimate. Conversation aggregate update (`input_tokens += input`, `output_tokens += output`, `cached_tokens += cacheRead + cacheWrite`, `total_usd += cost`) happens after the ledger insert; a failure there leaves the ledger row in place (`shortcut:` separate DB files; reconcile if needed). Empty `conversationID` is allowed (global usage, no conversation aggregate); non-empty must exist (`ErrNotFound`). `ListLedgerEntries(conversationID)` orders `created_at ASC, id ASC`; empty filter = all.
+
+**Tests:**
+* `packages/vault/chat_test.go` — OpenAI body/headers/usage/reported cost; Anthropic system/thinking/usage; key-disabled, unsupported adapter, request validation, 401 error JSON mapping, 500 body redaction, malformed/empty responses, redirect refusal, hot rotation.
+* `packages/vault/catalog_test.go` — OpenRouter-shaped catalog mapping/prices/capabilities, Anthropic catalog, disabled/unsupported/401 errors.
+* `packages/daemon/models_test.go` — default config, upsert/get/reopen/edit persistence, auto router validation and delete-in-use guard, profile validation table, corrupt/strict JSON cases, catalog sync override preservation/idempotency/errors.
+* `packages/daemon/ledger_test.go` — cost math, estimated vs reported costs, conversation summary aggregation, filters, reopen persistence, validation.
+
+**Deferred / follow-ups / shortcuts:**
+* CLI surfaces (`gg models`, `gg cost`, `gg vault` catalog) and UI; registry/ledger are library + HTTP-store only.
+* Provider adapters for `google-genai`, `azure-foundry`, `vertex-ai`, `aws-bedrock`, `litert-lm`; streaming responses, tool/function calls, multimodal content.
+* Auto router execution (`Auto -> slot` selection, attribution badge, Orchestrator, local GPU governor) — PRD-MOD-004 is a separate slice; registry only validates/stores mappings.
+* OpenAI-family thinking-budget wire mapping, Anthropic effort→budget mapping; compaction settings and spend caps (PRD-MOD-003 / PRD-OSS-005).
+* Real-network provider tests (all fake/httptest) and non-OpenRouter/Anthropic catalog shapes.
+* `shortcut:` `models.json` cross-process last-writer-wins lock; ledger cross-DB summary update; `RecordUsage` doesn't bump conversation `update_time`.
+* TypeScript bindings for schemas/proto.
 
 ---
 
@@ -101,7 +139,7 @@ This file records what has actually been implemented, the decisions behind it, a
 ## 4. Planned Next Order
 
 1. ~~Daemon unified store + `ConversationService` (PRD-CAP-001)~~ — done (`0592cde`).
-2. Model registry + provider normalization adapters + token/cost ledger (PRD-MOD-001, PRD-OSS-004).
+2. ~~Model registry + provider normalization adapters + token/cost ledger (PRD-MOD-001, PRD-OSS-004)~~ — done (`f9a1649`).
 3. Permission engine (`Deny > Ask > Allow`) + built-in tool loop.
 4. Shadow-tree 5-mode checkpoints (PRD-CAP-005).
 5. CLI headless `gg -p`.
