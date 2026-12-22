@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -551,5 +552,93 @@ func TestCheckpointRetention(t *testing.T) {
 	}
 	if _, err := eng2.Prune(ctx); err != nil {
 		t.Fatalf("Prune: %v", err)
+	}
+}
+
+func createDirLink(t *testing.T, linkPath, target string) {
+	t.Helper()
+	var err error
+	if runtime.GOOS == "windows" {
+		cmd := exec.Command("cmd", "/C", "mklink", "/J", linkPath, target)
+		if out, cmdErr := cmd.CombinedOutput(); cmdErr != nil {
+			err = errors.New(string(out))
+		} else {
+			err = nil
+		}
+		if err != nil {
+			err = os.Symlink(target, linkPath)
+		}
+	} else {
+		err = os.Symlink(target, linkPath)
+	}
+	if err != nil {
+		t.Skipf("cannot create directory link (needs junction/symlink support): %v", err)
+	}
+}
+
+func TestCheckpointDoesNotFollowLinks(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	outside := t.TempDir()
+	writeWorkspaceFile(t, outside, "secret.txt", "OUTSIDE-SECRET")
+	writeWorkspaceFile(t, ws, "a.txt", "local")
+	createDirLink(t, filepath.Join(ws, "link"), outside)
+
+	store := openTestStore(t, t.TempDir(), newClock())
+	eng := newTestCheckpointEngine(t, ws, store, nil)
+	cp, err := eng.CreateCheckpoint(ctx, CreateCheckpointInput{TurnIndex: 0})
+	if err != nil {
+		t.Fatalf("CreateCheckpoint with link: %v", err)
+	}
+	shadowGit := filepath.Join(store.DataDir(), "checkpoints", "project-1", "shadow.git")
+	tree := runRealGit(t, ws, "--git-dir="+filepath.ToSlash(shadowGit), "ls-tree", "-r", "--name-only", cp.TreeSHA)
+	if !strings.Contains(tree, "a.txt") {
+		t.Fatalf("shadow tree missing a.txt: %q", tree)
+	}
+	if strings.Contains(tree, "link") || strings.Contains(tree, "secret.txt") {
+		t.Fatalf("shadow tree followed link: %q", tree)
+	}
+
+	writeWorkspaceFile(t, ws, "a.txt", "changed")
+	preview, err := eng.PreviewCheckpointDiff(ctx, cp.ID)
+	if err != nil {
+		t.Fatalf("PreviewCheckpointDiff: %v", err)
+	}
+	if strings.Contains(preview, "OUTSIDE-SECRET") {
+		t.Fatal("preview leaked outside file contents")
+	}
+	if _, err := eng.Rewind(ctx, cp.ID, RewindCodeOnly, nil); err != nil {
+		t.Fatalf("Rewind with skipped link: %v", err)
+	}
+	if readWorkspaceFile(t, outside, "secret.txt") != "OUTSIDE-SECRET" {
+		t.Fatal("rewind modified outside file")
+	}
+	if readWorkspaceFile(t, ws, "a.txt") != "local" {
+		t.Fatal("rewind did not restore a.txt")
+	}
+
+	// Restore must fail closed when an existing workspace component becomes a
+	// link/junction pointing outside the workspace.
+	ws2 := t.TempDir()
+	outside2 := t.TempDir()
+	writeWorkspaceFile(t, outside2, "f.txt", "EXTERNAL")
+	writeWorkspaceFile(t, outside2, "extra.txt", "EXTRA")
+	writeWorkspaceFile(t, ws2, "sub/f.txt", "checkpoint-data")
+	store2 := openTestStore(t, t.TempDir(), newClock())
+	eng2 := newTestCheckpointEngine(t, ws2, store2, nil)
+	cp2, err := eng2.CreateCheckpoint(ctx, CreateCheckpointInput{TurnIndex: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(ws2, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	createDirLink(t, filepath.Join(ws2, "sub"), outside2)
+
+	if _, err := eng2.Rewind(ctx, cp2.ID, RewindCodeOnly, nil); err == nil {
+		t.Fatal("expected restore to refuse traversing junction/symlink")
+	}
+	if readWorkspaceFile(t, outside2, "f.txt") != "EXTERNAL" || readWorkspaceFile(t, outside2, "extra.txt") != "EXTRA" {
+		t.Fatal("refused restore modified outside files")
 	}
 }

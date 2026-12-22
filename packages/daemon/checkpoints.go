@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -630,35 +631,29 @@ func (e *CheckpointEngine) snapshotWorkspace(ctx context.Context, workTree, inde
 	if _, err := e.git(ctx, workTree, indexFile, nil, "read-tree", "--empty"); err != nil {
 		return "", err
 	}
-	out, err := e.git(ctx, workTree, indexFile, nil, "ls-files", "--others", "--exclude-standard", "-z")
+	candidates, err := collectWorkspaceFiles(workTree)
 	if err != nil {
 		return "", err
 	}
-	var excludes []string
-	excludes = append(excludes, ":(exclude,literal).git", ":(exclude,glob).git/**")
-	for _, p := range splitNul(out) {
-		if p == "" || p == ".git" || strings.HasPrefix(p, ".git/") {
-			continue
-		}
-		info, err := os.Lstat(filepath.Join(workTree, filepath.FromSlash(p)))
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if info.Size() > checkpointMaxBlobBytes {
-			excludes = append(excludes, ":(exclude,literal)"+p)
-		}
-	}
-	entries := make([]string, 0, 1+len(excludes))
-	entries = append(entries, ".")
-	entries = append(entries, excludes...)
-	pathspecFile, err := writePathspecFile(e.projectDir, entries)
+	safe, err := e.filterIgnoredFiles(ctx, workTree, candidates)
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(pathspecFile)
-	if _, err := e.git(ctx, workTree, indexFile, nil,
-		"add", "-A", "--pathspec-from-file="+gitSlash(pathspecFile), "--pathspec-file-nul"); err != nil {
-		return "", err
+	if len(safe) > 0 {
+		entries := make([]string, 0, len(safe))
+		for _, p := range safe {
+			entries = append(entries, ":(literal)"+p)
+		}
+		pathspecFile, err := writePathspecFile(e.projectDir, entries)
+		if err != nil {
+			return "", err
+		}
+		if _, err := e.git(ctx, workTree, indexFile, nil,
+			"add", "-A", "--pathspec-from-file="+gitSlash(pathspecFile), "--pathspec-file-nul"); err != nil {
+			os.Remove(pathspecFile)
+			return "", err
+		}
+		os.Remove(pathspecFile)
 	}
 	treeOut, err := e.git(ctx, workTree, indexFile, nil, "write-tree")
 	if err != nil {
@@ -669,6 +664,100 @@ func (e *CheckpointEngine) snapshotWorkspace(ctx context.Context, workTree, inde
 		return "", fmt.Errorf("daemon: git write-tree returned invalid tree %q", tree)
 	}
 	return tree, nil
+}
+
+// collectWorkspaceFiles walks the workspace without following symlinks or
+// reparse points (Windows junctions), skips .git entries, skips blobs over
+// the shadow size limit, and returns slash-relative regular file paths.
+func collectWorkspaceFiles(workTree string) ([]string, error) {
+	var out []string
+	root := filepath.Clean(workTree)
+	var walk func(dir, rel string) error
+	walk = func(dir, rel string) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return fmt.Errorf("checkpoint: walk %s: %w", dir, err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == ".git" {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return fmt.Errorf("checkpoint: stat %s: %w", filepath.Join(dir, name), err)
+			}
+			if isReparseOrSymlink(info) {
+				// Do not follow symlinks/junctions or snapshot the link itself.
+				continue
+			}
+			childRel := name
+			if rel != "" {
+				childRel = rel + "/" + name
+			}
+			switch {
+			case info.IsDir():
+				if err := walk(filepath.Join(dir, name), childRel); err != nil {
+					return err
+				}
+			case info.Mode().IsRegular():
+				if info.Size() > checkpointMaxBlobBytes {
+					continue
+				}
+				out = append(out, childRel)
+			default:
+				// Ignore sockets, devices, pipes, and other non-regular entries.
+			}
+		}
+		return nil
+	}
+	if err := walk(root, ""); err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// filterIgnoredFiles applies the workspace's .gitignore rules through git
+// check-ignore on our already-vetted path list (never via directory traversal).
+func (e *CheckpointEngine) filterIgnoredFiles(ctx context.Context, workTree string, candidates []string) ([]string, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	var input bytes.Buffer
+	for _, p := range candidates {
+		input.WriteString(p)
+		input.WriteByte(0)
+	}
+	cmd := exec.CommandContext(ctx, e.gitPath,
+		"--git-dir="+gitSlash(e.shadowGit),
+		"--work-tree="+gitSlash(workTree),
+		"check-ignore", "--no-index", "--stdin", "-z")
+	cmd.Dir = workTree
+	cmd.Env = gitSanitizedEnv(nil)
+	cmd.Stdin = &input
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	err := cmd.Run()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			return nil, fmt.Errorf("daemon: git check-ignore failed: %v: %s", err, sanitizeGitOutput(errOut.String()))
+		}
+	}
+	ignored := make(map[string]struct{})
+	for _, p := range splitNul(out.Bytes()) {
+		ignored[p] = struct{}{}
+	}
+	safe := make([]string, 0, len(candidates))
+	for _, p := range candidates {
+		if _, skip := ignored[p]; skip {
+			continue
+		}
+		safe = append(safe, p)
+	}
+	return safe, nil
 }
 
 func writePathspecFile(dir string, entries []string) (string, error) {
@@ -730,6 +819,32 @@ func (e *CheckpointEngine) lsTree(ctx context.Context, workTree, tree string) ([
 	return splitNul(out), nil
 }
 
+type treeEntry struct {
+	mode string
+	path string
+}
+
+func (e *CheckpointEngine) lsTreeEntries(ctx context.Context, workTree, tree string) ([]treeEntry, error) {
+	out, err := e.git(ctx, workTree, "", nil, "ls-tree", "-r", "-z", tree)
+	if err != nil {
+		return nil, err
+	}
+	records := splitNul(out)
+	entries := make([]treeEntry, 0, len(records))
+	for _, rec := range records {
+		tab := strings.IndexByte(rec, '\t')
+		if tab < 0 {
+			return nil, fmt.Errorf("%w: malformed ls-tree record", ErrCorrupt)
+		}
+		meta := strings.Fields(rec[:tab])
+		if len(meta) != 3 {
+			return nil, fmt.Errorf("%w: malformed ls-tree metadata", ErrCorrupt)
+		}
+		entries = append(entries, treeEntry{mode: meta[0], path: rec[tab+1:]})
+	}
+	return entries, nil
+}
+
 // restoreCodeLocked snapshots the current tree, then applies the checkpoint
 // tree; returns the number of changed paths and the pre-restore tree for
 // rollback.
@@ -781,26 +896,45 @@ func (e *CheckpointEngine) countTreeChanges(ctx context.Context, workTree, fromT
 	return len(splitNul(out)), nil
 }
 
-// checkoutTree makes the workspace match targetTree for all non-ignored,
-// non-excluded files: removes paths present in fromTree but absent from
-// targetTree, then checks out targetTree through a private index.
+// checkoutTree makes the workspace match targetTree for all snapshot-eligible
+// files: validates target entries and paths physically (no symlink/reparse
+// components), removes paths present in fromTree but absent from targetTree,
+// then checks out targetTree through a private index.
 func (e *CheckpointEngine) checkoutTree(ctx context.Context, workspace, fromTree, targetTree string) error {
+	targetEntries, err := e.lsTreeEntries(ctx, workspace, targetTree)
+	if err != nil {
+		return err
+	}
+	targetSet := make(map[string]struct{}, len(targetEntries))
+	for _, entry := range targetEntries {
+		if entry.mode != "100644" && entry.mode != "100755" {
+			return fmt.Errorf("%w: unsupported tree entry mode %s for %q", ErrInvalidInput, entry.mode, entry.path)
+		}
+		if err := checkNoReparseComponents(workspace, entry.path, true); err != nil {
+			return err
+		}
+		targetSet[entry.path] = struct{}{}
+	}
 	currentPaths, err := e.lsTree(ctx, workspace, fromTree)
 	if err != nil {
 		return err
 	}
-	targetList, err := e.lsTree(ctx, workspace, targetTree)
-	if err != nil {
-		return err
-	}
-	targetSet := make(map[string]struct{}, len(targetList))
-	for _, p := range targetList {
-		targetSet[p] = struct{}{}
-	}
+	var deletePaths []string
 	for _, p := range currentPaths {
 		if _, keep := targetSet[p]; keep {
 			continue
 		}
+		// Parent components must be real directories; a leaf symlink can be
+		// unlinked safely, but an ancestor junction must never be traversed.
+		if err := checkNoReparseComponents(workspace, p, false); err != nil {
+			return err
+		}
+		if _, err := safeWorkspaceJoin(workspace, p); err != nil {
+			return err
+		}
+		deletePaths = append(deletePaths, p)
+	}
+	for _, p := range deletePaths {
 		full, err := safeWorkspaceJoin(workspace, p)
 		if err != nil {
 			return err
@@ -820,6 +954,42 @@ func (e *CheckpointEngine) checkoutTree(ctx context.Context, workspace, fromTree
 	}
 	if _, err := e.git(ctx, workspace, restoreIndex, nil, "checkout-index", "-a", "-f"); err != nil {
 		return err
+	}
+	return nil
+}
+
+// checkNoReparseComponents verifies (via Lstat) that no existing path component
+// of slashRel is a symlink or Windows reparse point. includeLeaf also checks
+// the final component; missing components are safe and stop the check.
+func checkNoReparseComponents(workspace, slashRel string, includeLeaf bool) error {
+	if slashRel == "" || strings.ContainsRune(slashRel, 0) {
+		return fmt.Errorf("%w: invalid tree path", ErrInvalidInput)
+	}
+	clean := filepath.Clean(filepath.FromSlash(slashRel))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: tree path escapes workspace", ErrInvalidInput)
+	}
+	parts := strings.Split(filepath.ToSlash(clean), "/")
+	cur := filepath.Clean(workspace)
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		isLeaf := i == len(parts)-1
+		info, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("daemon: stat workspace path %q: %w", slashRel, err)
+		}
+		if isLeaf && !includeLeaf {
+			return nil
+		}
+		if isReparseOrSymlink(info) {
+			return fmt.Errorf("%w: workspace path %q traverses a symlink or reparse point", ErrInvalidInput, slashRel)
+		}
+		if !isLeaf && !info.IsDir() {
+			return fmt.Errorf("%w: workspace path %q has a non-directory parent", ErrInvalidInput, slashRel)
+		}
 	}
 	return nil
 }
