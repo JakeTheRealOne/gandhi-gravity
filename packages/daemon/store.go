@@ -22,7 +22,7 @@ import (
 const (
 	defaultDataDirName = ".gandhi-gravity/data"
 	dbFileName         = "conversations.sqlite"
-	schemaVersion      = 1
+	schemaVersion      = 2
 
 	defaultPageSize = 20
 	maxPageSize     = 100
@@ -259,6 +259,20 @@ func (s *Store) migrate() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_conversations_update_time
 			ON conversations(update_time DESC, id DESC)`,
+		`CREATE TABLE IF NOT EXISTS checkpoints (
+			id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL,
+			conversation_id TEXT NOT NULL DEFAULT '',
+			workspace_path TEXT NOT NULL,
+			turn_index INTEGER NOT NULL,
+			message_index INTEGER NOT NULL DEFAULT 0,
+			tree_sha TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_checkpoints_project
+			ON checkpoints(project_id, created_at DESC, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_checkpoints_conversation
+			ON checkpoints(conversation_id, turn_index)`,
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
