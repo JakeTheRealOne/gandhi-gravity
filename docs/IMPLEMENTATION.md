@@ -7,13 +7,13 @@ This file records what has actually been implemented, the decisions behind it, a
 ## 1. Toolchain & Commands
 
 * **Stack:** Go for `packages/daemon`, `packages/cli`, `packages/relay`; TypeScript for UI surfaces; proto contracts in `packages/proto`.
-* Go modules live per package (`packages/proto`, `packages/vault`, `packages/cli`, later more) and are joined by the root `go.work`. Because the repo root is not itself a module, address modules explicitly from the repo root:
-  * `go vet ./packages/proto/... ./packages/vault/... ./packages/cli/...`
-  * `go test -count=1 ./packages/vault/... ./packages/cli/...`
-  * `go build ./packages/cli/cmd/gg`
+* Go modules live per package (`packages/proto`, `packages/vault`, `packages/cli`, `packages/daemon`, later more) and are joined by the root `go.work`. Because the repo root is not itself a module, address modules explicitly from the repo root:
+  * `go vet ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/...`
+  * `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...`
+  * `go build -o <tmp>/gg ./packages/cli/cmd/gg` (avoid building into the repo root, which would leave `gg.exe`)
   * `gofmt -l packages` (must print nothing)
-* `packages/cli/go.mod` also carries `replace github.com/gandhi-gravity/gandhi-gravity/packages/vault => ../vault` so it resolves without a remote.
-* **Proto codegen:** proto files must live at `packages/proto/<proto package path>/...` (e.g. `package gandhi.vault.v1` ↔ `gandhi/vault/v1/vault.proto`) or `buf lint` fails. From `packages/proto`: `buf lint && buf generate` (requires `buf` on PATH and `protoc-gen-go` in `GOPATH/bin`). Only Go message bindings are generated so far; TypeScript bindings are deferred until a TS package consumes the proto.
+* `packages/cli/go.mod` carries `replace .../packages/vault => ../vault` and `packages/daemon/go.mod` carries `replace .../packages/proto => ../proto` so modules resolve without a remote.
+* **Proto codegen:** proto files must live at `packages/proto/<proto package path>/...` (e.g. `package gandhi.vault.v1` ↔ `gandhi/vault/v1/vault.proto`) or `buf lint` fails. From `packages/proto`: `buf lint && buf generate` (requires `buf` on PATH, plus `protoc-gen-go` and `protoc-gen-connect-go` in `GOPATH/bin`). Generates Go messages plus Connect service stubs for every service; TypeScript bindings are deferred until a TS package consumes the proto.
 
 ---
 
@@ -58,6 +58,37 @@ This file records what has actually been implemented, the decisions behind it, a
 * `go test -race` not run (needs cgo/gcc).
 * CLI `gg vault lock`/`unlock` do not persist lock state across processes.
 
+### PRD-CAP-001 — Unified Local Store & `ConversationService` (2026-12-22, commit `0592cde`)
+
+**Shipped:**
+* `packages/proto/product/v1/conversation.proto` → `gen/go/product/v1/conversation.pb.go` + `productv1connect/conversation.connect.go` (and Connect stubs for `VaultService`). Contract matches FSD §1.2: `CreateConversation`, `ListConversations`, `GetConversation`, `UpdateConversation`, `DeleteConversation`. Added optional `parent_conversation_id` to create (needed by the list filter and `/fork`). `context_ceiling` is `int32` so protojson emits a JSON number; the other 64-bit fields (token counts, timestamps as RFC3339 strings) follow standard protojson rules.
+* `packages/daemon/store.go` — SQLite `~/.gandhi-gravity/data/conversations.sqlite` (dir `0700`, WAL, `busy_timeout=5000`, `foreign_keys=ON`, schema version pinned via `PRAGMA user_version=1`), single connection per `Store`. Tables: `projects`, `conversations`. Store API: `CreateProject/GetProject/ListProjects/DeleteProject`, `CreateConversation/GetConversation/ListConversations/UpdateConversation/DeleteConversation`, `AppendTranscript/ReadTranscript`.
+* `packages/daemon/transcript.go` — shared JSONL transcript at `brain/<conversation-id>/.system_generated/logs/transcript.jsonl` (`0600`), entries `{index, role, text, createdAt}`.
+* `packages/daemon/service.go` — `ConversationService` Connect handler + `NewConversationHTTPHandler(store, csrfToken)` enforcing the FSD §1.2 local API headers.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Layout:** `brain/<id>/` is created on conversation create (0700) and removed on delete; `transcript.jsonl` lives under it. Deleting a conversation deletes the row + brain dir (transcript/artifacts). Deleting a project detaches conversations via `ON DELETE SET NULL` (stored/returned as `""`).
+* **IDs & validation:** UUIDv4 conversation/project IDs, normalized lowercase and validated on every lookup/update/delete and in page tokens. Known-project/parent checks: `ErrProjectNotFound`, `ErrParentNotFound`. Model defaults to `"auto"`; any other value must contain `/` (`<provider>/<model-slug>`), max 200, no whitespace/control. Title ≤ 512 no control; tags trimmed, deduped (insertion order), ≤ 64 tags of ≤ 64 chars; context ceiling `0..10_000_000`; environment/group ≤ 200; all SQL parameterized.
+* **Title lock rule:** `UpdateConversation` with a `Title` sets `title_locked=true` unless `title_locked` is explicitly present in the same update (explicit `false` unlocks). Title cannot be set to empty.
+* **Updates & times:** `updated_at` and `update_time` are the same UTC clock value (RFC3339Nano in proto); metadata edits and transcript appends bump both. `CreateConversation` with `prompt` joins prompt part texts and appends a `user` transcript entry (which is what bumps `update_time` past `created_at`).
+* **List semantics:** default page size 20, max 100 (values <0 or >100 are `InvalidArgument`, 0 = default). Order `update_time DESC, id DESC`. Keyset `page_token` = base64url(JSON `{t: unixNano, i: uuid}`); opaque to clients, invalid tokens are `InvalidArgument`. `parent_conversation_id` is tri-state: unset = any (including forks), explicit `""` = top-level only, value = direct children. `project_id` empty = any. `tags` require all listed tags (SQLite `json_each`). Archived excluded unless `include_archived`.
+* **Transcripts:** roles `user|assistant|system|tool` (lowercased), text non-empty valid UTF-8 ≤ 16 MiB, append assigns sequential `index`; read returns `[]` when no file exists. `shortcut:` in `transcript.go` — append/index assumes a single local writer per conversation (O_APPEND); revisit if multiple daemons write the same thread.
+* **Service headers:** `NewConversationHTTPHandler` accepts only `POST` (405), requires `x-gandhi-csrf-token` matching the configured token via SHA-256 constant-time compare (403, including when the configured token is empty), `Connect-Protocol-Version: 1` (400), and `Content-Type: application/json` (415). Responses are Connect unary JSON (camelCase protojson). Store sentinel errors map to Connect codes: not-found family → `NotFound`, invalid input → `InvalidArgument`, anything else → generic `Internal` (no internal paths leaked).
+* **Shared store:** every operation reads/writes the SQLite file directly, so separate `Store`/handler instances (and processes) immediately see each other's changes. No separate per-surface databases.
+* **Cost summary** columns exist (`input_tokens`, `output_tokens`, `cached_tokens`, `total_usd`) but are zero until the token/cost ledger slice wires them.
+
+**Tests:**
+* `packages/daemon/store_test.go` — default data dir, project/conversation lifecycle, title-lock rule, annotations, validation, transcript JSONL + permissions + corrupt detection, delete cleanup, project-detach FK, filters/parent/archive/tags, multi-page keyset pagination, two instances sharing the store, concurrent writers across two stores.
+* `packages/daemon/service_test.go` — Connect JSON round trip (create/list/get/update/delete), error code mapping, raw JSON camelCase shape, cross-instance second daemon client + transcript share, header enforcement (CSRF/protocol/content-type/method/empty token).
+
+**Deferred / follow-ups / shortcuts:**
+* `gg server` process lifecycle, `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child env injection, and the 403 inside terminal sandbox (sandbox/marker not implemented yet).
+* CLI consumption: `gg conversations list|clean|compact` and `gg -c` resume/fork still unimplemented; only the store + HTTP API exist.
+* Artifact content CRUD under `brain/<id>/` (PRD-CAP-008); only the brain dir lifecycle exists here.
+* Orphaned shadow-checkpoint cleanup on conversation delete (PRD-CAP-005 checkpoints don't exist yet).
+* TypeScript proto bindings for the UI/remote client.
+* `run_state` stays `idle`; no agent runtime yet to transition it or populate `cost_summary`.
+
 ---
 
 ## 3. Conventions for New Slices
@@ -69,7 +100,7 @@ This file records what has actually been implemented, the decisions behind it, a
 
 ## 4. Planned Next Order
 
-1. Daemon unified store + `ConversationService` (PRD-CAP-001).
+1. ~~Daemon unified store + `ConversationService` (PRD-CAP-001)~~ — done (`0592cde`).
 2. Model registry + provider normalization adapters + token/cost ledger (PRD-MOD-001, PRD-OSS-004).
 3. Permission engine (`Deny > Ask > Allow`) + built-in tool loop.
 4. Shadow-tree 5-mode checkpoints (PRD-CAP-005).

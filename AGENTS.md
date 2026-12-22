@@ -49,7 +49,7 @@ gandhi-gravity/
 
 ### Current Implementation Status
 * **Stack:** Go modules for `packages/daemon`, `packages/cli`, and `packages/relay`; TypeScript for UI surfaces (`packages/ui`, `desktop`, `web-remote`, `extensions`); unified via root `go.work`.
-* **Implemented so far:** `packages/proto` (`VaultService` contract + generated Go bindings), `packages/vault` (PRD-OSS-003), `packages/cli` (headless `gg vault` only — no TUI yet). Everything else in the layout is still planned.
+* **Implemented so far:** `packages/proto` (`VaultService` + `ConversationService` contracts with generated Go and Connect bindings), `packages/vault` (PRD-OSS-003), `packages/daemon` (PRD-CAP-001 unified SQLite/JSONL store + ConversationService HTTP handler), `packages/cli` (headless `gg vault` only — no TUI/daemon commands yet). Everything else in the layout is still planned.
 * **Commands, design decisions, deferred items, and the slice log live in `docs/IMPLEMENTATION.md`** — read it before starting a new slice, and update it after finishing one (see §6 Verification Gate 6).
 
 ---
