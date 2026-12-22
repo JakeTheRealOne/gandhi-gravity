@@ -1,0 +1,136 @@
+syntax = "proto3";
+
+// ConversationService is the local Connect HTTP+JSON API over the unified
+// store (~/.gandhi-gravity/data/) shared by Desktop App, gg CLI, IDE, and
+// ACP extensions (PRD-CAP-001, FSD §1.2).
+package product.v1;
+
+option go_package = "github.com/gandhi-gravity/gandhi-gravity/packages/proto/gen/go/product/v1;productv1";
+
+message PromptPart {
+  string text = 1;
+}
+
+message ConversationMetadata {
+  string project_id = 1;
+  string environment_id = 2;
+  string parent_conversation_id = 3;
+  string model = 4;
+  int32 context_ceiling = 5;
+  string created_at = 6;
+  string updated_at = 7;
+}
+
+message ConversationAnnotations {
+  string title = 1;
+  bool title_locked = 2;
+  repeated string tags = 3;
+  bool archived = 4;
+  bool pinned = 5;
+  bool starred = 6;
+  string conversation_group_id = 7;
+}
+
+message CostSummary {
+  int64 input_tokens = 1;
+  int64 output_tokens = 2;
+  int64 cached_tokens = 3;
+  double total_usd = 4;
+}
+
+message ConversationState {
+  string summary = 1;
+  string run_state = 2;
+  int32 checkpoint_count = 3;
+  string update_time = 4;
+}
+
+message Conversation {
+  string id = 1;
+  ConversationMetadata metadata = 2;
+  ConversationAnnotations annotations = 3;
+  CostSummary cost_summary = 4;
+  ConversationState state = 5;
+}
+
+message CreateConversationRequest {
+  string project_id = 1;
+  string environment_id = 2;
+  string title = 3;
+  bool title_locked = 4;
+  repeated string tags = 5;
+  // "auto" (default) or "<provider>/<model-slug>".
+  string model = 6;
+  int32 context_ceiling = 7;
+  repeated PromptPart prompt = 8;
+  string parent_conversation_id = 9;
+}
+
+message CreateConversationResponse {
+  Conversation conversation = 1;
+}
+
+message ListConversationsRequest {
+  // Default 20, maximum 100.
+  int32 page_size = 1;
+  string page_token = 2;
+  // Empty means no project filter.
+  string project_id = 3;
+  // Unset means any conversation; "" (explicit) means top-level only;
+  // a value filters to direct children (forks) of that conversation.
+  optional string parent_conversation_id = 4;
+  repeated string tags = 5;
+  bool include_archived = 6;
+}
+
+message ListConversationsResponse {
+  repeated Conversation conversations = 1;
+  string next_page_token = 2;
+}
+
+message GetConversationRequest {
+  string conversation_id = 1;
+}
+
+message GetConversationResponse {
+  Conversation conversation = 1;
+}
+
+message TagList {
+  repeated string tags = 1;
+}
+
+// Partial annotations update. A manual title edit sets title_locked=true
+// unless title_locked is explicitly provided (e.g. false to unlock).
+message UpdateAnnotations {
+  optional string title = 1;
+  optional bool title_locked = 2;
+  optional TagList tags = 3;
+  optional bool archived = 4;
+  optional bool pinned = 5;
+  optional bool starred = 6;
+  optional string conversation_group_id = 7;
+}
+
+message UpdateConversationRequest {
+  string conversation_id = 1;
+  UpdateAnnotations annotations = 2;
+}
+
+message UpdateConversationResponse {
+  Conversation conversation = 1;
+}
+
+message DeleteConversationRequest {
+  string conversation_id = 1;
+}
+
+message DeleteConversationResponse {}
+
+service ConversationService {
+  rpc CreateConversation(CreateConversationRequest) returns (CreateConversationResponse);
+  rpc ListConversations(ListConversationsRequest) returns (ListConversationsResponse);
+  rpc GetConversation(GetConversationRequest) returns (GetConversationResponse);
+  rpc UpdateConversation(UpdateConversationRequest) returns (UpdateConversationResponse);
+  rpc DeleteConversation(DeleteConversationRequest) returns (DeleteConversationResponse);
+}

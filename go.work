@@ -1,7 +1,8 @@
-go 1.24
+go 1.26.0
 
 use (
 	./packages/cli
+	./packages/daemon
 	./packages/proto
 	./packages/vault
 )

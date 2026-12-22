@@ -1,5 +1,8 @@
 module github.com/gandhi-gravity/gandhi-gravity/packages/proto
 
-go 1.24
+go 1.26.0
 
-require google.golang.org/protobuf v1.36.11
+require (
+	connectrpc.com/connect v1.21.1
+	google.golang.org/protobuf v1.36.11
+)
