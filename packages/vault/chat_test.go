@@ -156,6 +156,226 @@ func TestChatAnthropic(t *testing.T) {
 	}
 }
 
+func TestChatOpenAIToolCalls(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"choices":[{"message":{"content":null,"tool_calls":[
+				{"id":"call_9","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}},
+				{"type":"function","function":{"name":"run_command","arguments":""}}
+			]},"finish_reason":"tool_calls"}]
+		}`)
+	}))
+	defer srv.Close()
+
+	v := newPassphraseVault(t, t.TempDir())
+	key, err := v.AddKey(AddKeyInput{Provider: "openai", Secret: "sk-tool-secret-123456", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := v.Chat(context.Background(), key.KeyID, ChatRequest{
+		Model: "gpt-x",
+		Messages: []ChatMessage{
+			{Role: "user", Content: "read a.txt"},
+			{Role: "assistant", Content: "", ToolCalls: []ToolCall{{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.txt"}`)}}},
+			{Role: "tool", ToolCallID: "call_1", Content: `{"output":"hi"}`},
+		},
+		Tools: []ToolDefinition{{
+			Name:        "read_file",
+			Description: "Read a file.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if resp.Provider != "openai" || resp.StopReason != "tool_calls" || resp.Text != "" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if len(resp.ToolCalls) != 2 {
+		t.Fatalf("tool calls = %+v", resp.ToolCalls)
+	}
+	if resp.ToolCalls[0].ID != "call_9" || resp.ToolCalls[0].Name != "read_file" || string(resp.ToolCalls[0].Arguments) != `{"path":"a.txt"}` {
+		t.Fatalf("tool call 0 = %+v args=%s", resp.ToolCalls[0], resp.ToolCalls[0].Arguments)
+	}
+	if resp.ToolCalls[1].ID != "call_2" || string(resp.ToolCalls[1].Arguments) != "{}" {
+		t.Fatalf("tool call 1 = %+v args=%s", resp.ToolCalls[1], resp.ToolCalls[1].Arguments)
+	}
+
+	msgs, _ := gotBody["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("messages = %v", gotBody["messages"])
+	}
+	assistant := msgs[1].(map[string]any)
+	if assistant["role"] != "assistant" || assistant["content"] != nil {
+		t.Fatalf("assistant message = %v", assistant)
+	}
+	reqCalls, _ := assistant["tool_calls"].([]any)
+	if len(reqCalls) != 1 {
+		t.Fatalf("request tool_calls = %v", assistant["tool_calls"])
+	}
+	call := reqCalls[0].(map[string]any)
+	fn, _ := call["function"].(map[string]any)
+	if call["id"] != "call_1" || call["type"] != "function" || fn["name"] != "read_file" || fn["arguments"] != `{"path":"a.txt"}` {
+		t.Fatalf("request tool call = %v", call)
+	}
+	toolMsg := msgs[2].(map[string]any)
+	if toolMsg["role"] != "tool" || toolMsg["tool_call_id"] != "call_1" || toolMsg["content"] != `{"output":"hi"}` {
+		t.Fatalf("tool message = %v", toolMsg)
+	}
+	tools, _ := gotBody["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools = %v", gotBody["tools"])
+	}
+	td := tools[0].(map[string]any)
+	if td["type"] != "function" {
+		t.Fatalf("tool def = %v", td)
+	}
+	tdfn := td["function"].(map[string]any)
+	params, _ := tdfn["parameters"].(map[string]any)
+	if tdfn["name"] != "read_file" || params["type"] != "object" {
+		t.Fatalf("tool def function = %v", tdfn)
+	}
+}
+
+func TestChatOpenAIInvalidToolArguments(t *testing.T) {
+	for _, body := range []string{
+		`{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"read_file","arguments":"not json"}}]}}]}`,
+		`{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"read_file","arguments":"[1,2]"}}]}}]}`,
+		`{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"bad name","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"message":{"tool_calls":[{"id":"bad id","function":{"name":"read_file","arguments":"{}"}}]}}]}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, body)
+		}))
+		v := newPassphraseVault(t, t.TempDir())
+		key, err := v.AddKey(AddKeyInput{Provider: "openai", Secret: "sk-bad-tool-secret-123456", BaseURL: srv.URL})
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		_, err = v.Chat(context.Background(), key.KeyID, ChatRequest{Model: "gpt-x", Messages: []ChatMessage{{Role: "user", Content: "hi"}}})
+		srv.Close()
+		if !errors.Is(err, ErrInvalidProviderResponse) {
+			t.Fatalf("body %s err = %v", body, err)
+		}
+	}
+}
+
+func TestChatAnthropicToolCalls(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"content":[
+				{"type":"text","text":"let me check"},
+				{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"a.txt"}}
+			],
+			"stop_reason":"tool_use",
+			"usage":{"input_tokens":50,"output_tokens":20}
+		}`)
+	}))
+	defer srv.Close()
+
+	v := newPassphraseVault(t, t.TempDir())
+	key, err := v.AddKey(AddKeyInput{Provider: "anthropic", Secret: "sk-ant-tool-secret-123456", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := v.Chat(context.Background(), key.KeyID, ChatRequest{
+		Model:           "claude-x",
+		MaxOutputTokens: 512,
+		Messages: []ChatMessage{
+			{Role: "user", Content: "read a.txt"},
+			{Role: "assistant", Content: "calling", ToolCalls: []ToolCall{{ID: "toolu_0", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.txt"}`)}}},
+			{Role: "tool", ToolCallID: "toolu_0", Content: `{"output":"hi"}`},
+			{Role: "tool", ToolCallID: "toolu_0", Content: `{"output":"again"}`},
+		},
+		Tools: []ToolDefinition{{
+			Name:        "read_file",
+			Description: "Read a file.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if resp.Provider != "anthropic" || resp.Text != "let me check" || resp.StopReason != "tool_use" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ID != "toolu_1" || resp.ToolCalls[0].Name != "read_file" || string(resp.ToolCalls[0].Arguments) != `{"path":"a.txt"}` {
+		t.Fatalf("tool calls = %+v", resp.ToolCalls)
+	}
+
+	msgs, _ := gotBody["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("messages = %v", gotBody["messages"])
+	}
+	assistant := msgs[1].(map[string]any)
+	blocks, _ := assistant["content"].([]any)
+	if assistant["role"] != "assistant" || len(blocks) != 2 {
+		t.Fatalf("assistant message = %v", assistant)
+	}
+	tu := blocks[1].(map[string]any)
+	if tu["type"] != "tool_use" || tu["id"] != "toolu_0" || tu["name"] != "read_file" {
+		t.Fatalf("tool_use block = %v", tu)
+	}
+	input, _ := tu["input"].(map[string]any)
+	if input["path"] != "a.txt" {
+		t.Fatalf("tool_use input = %v", tu["input"])
+	}
+	toolMsg := msgs[2].(map[string]any)
+	tblocks, _ := toolMsg["content"].([]any)
+	if toolMsg["role"] != "user" || len(tblocks) != 2 {
+		t.Fatalf("tool result message = %v", toolMsg)
+	}
+	tr := tblocks[0].(map[string]any)
+	if tr["type"] != "tool_result" || tr["tool_use_id"] != "toolu_0" || tr["content"] != `{"output":"hi"}` {
+		t.Fatalf("tool_result block = %v", tr)
+	}
+	tools, _ := gotBody["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools = %v", gotBody["tools"])
+	}
+	at := tools[0].(map[string]any)
+	schema, _ := at["input_schema"].(map[string]any)
+	if at["name"] != "read_file" || schema["type"] != "object" {
+		t.Fatalf("anthropic tool = %v", at)
+	}
+}
+
+func TestChatToolMessageValidation(t *testing.T) {
+	v := newPassphraseVault(t, t.TempDir())
+	key, err := v.AddKey(AddKeyInput{Provider: "openai", Secret: "sk-val-secret-123456", BaseURL: "http://127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := []ChatRequest{
+		{Model: "m", Messages: []ChatMessage{{Role: "tool", Content: "x"}}},
+		{Model: "m", Messages: []ChatMessage{{Role: "tool", ToolCallID: "c1", Content: ""}}},
+		{Model: "m", Messages: []ChatMessage{{Role: "assistant", Content: ""}}},
+		{Model: "m", Messages: []ChatMessage{{Role: "user", Content: "hi", ToolCallID: "c1"}}},
+		{Model: "m", Messages: []ChatMessage{{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Name: "read_file", Arguments: json.RawMessage(`[1]`)}}}}},
+		{Model: "m", Messages: []ChatMessage{{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Name: "bad name", Arguments: json.RawMessage(`{}`)}}}}},
+		{Model: "m", Messages: []ChatMessage{{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Name: "a", Arguments: json.RawMessage(`{}`)}, {ID: "c1", Name: "b", Arguments: json.RawMessage(`{}`)}}}}},
+		{Model: "m", Messages: []ChatMessage{{Role: "user", Content: "hi"}}, Tools: []ToolDefinition{{Name: "a", Parameters: json.RawMessage(`[]`)}}},
+		{Model: "m", Messages: []ChatMessage{{Role: "user", Content: "hi"}}, Tools: []ToolDefinition{{Name: "a", Parameters: json.RawMessage(`{}`)}, {Name: "a", Parameters: json.RawMessage(`{}`)}}},
+	}
+	for i, req := range bad {
+		if _, err := v.Chat(context.Background(), key.KeyID, req); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("case %d err = %v, want invalid input", i, err)
+		}
+	}
+}
+
 func TestChatErrors(t *testing.T) {
 	v := newPassphraseVault(t, t.TempDir())
 	ctx := context.Background()

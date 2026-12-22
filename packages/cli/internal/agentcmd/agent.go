@@ -1,0 +1,205 @@
+// Package agentcmd implements headless `gg -p` prompt execution (PRD-CAP-020).
+package agentcmd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
+)
+
+const usageText = `Usage: gg -p <prompt> [flags]
+
+  -p, --print, --prompt <text>    Run a single prompt non-interactively (headless).
+  --model <id>                    Model profile ID from models.json, or "auto" (default).
+  --conversation <id>             Continue an existing conversation by ID.
+  --output-format <fmt>           text (default) or json.
+  --input-format <fmt>            text (default).
+  --print-timeout <duration>      Timeout for the whole turn (e.g. 30s, 2m; 0 = none).
+  --offline                       Block non-local providers (local runtimes only).
+  --shell <shell>                 run_command shell: auto, pwsh, powershell, bash, zsh, wsl, or a path.
+  --disable-slash-commands        Pass leading "/" prompts literally (slash commands are not implemented yet).
+  --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
+  -h, --help                      Show this help.
+
+Environment: GG_VAULT_PASSPHRASE_FILE, GG_OFFLINE=1.
+`
+
+func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
+	_ = stdin
+	fs := flag.NewFlagSet("gg", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
+
+	var prompt, model, conversation, outputFormat, inputFormat, shell string
+	var timeout time.Duration
+	var offline, disableSlash, skipPermissions bool
+	fs.StringVar(&prompt, "p", "", "")
+	fs.StringVar(&prompt, "print", "", "")
+	fs.StringVar(&prompt, "prompt", "", "")
+	fs.StringVar(&model, "model", "", "")
+	fs.StringVar(&conversation, "conversation", "", "")
+	fs.StringVar(&outputFormat, "output-format", "text", "")
+	fs.StringVar(&inputFormat, "input-format", "text", "")
+	fs.DurationVar(&timeout, "print-timeout", 0, "")
+	fs.BoolVar(&offline, "offline", false, "")
+	fs.StringVar(&shell, "shell", "auto", "")
+	fs.BoolVar(&disableSlash, "disable-slash-commands", false, "")
+	fs.BoolVar(&skipPermissions, "dangerously-skip-permissions", false, "")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "gg: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	if strings.TrimSpace(prompt) == "" {
+		fmt.Fprintln(stderr, "gg: -p requires a prompt")
+		fmt.Fprint(stderr, usageText)
+		return 2
+	}
+	switch outputFormat {
+	case "text", "json":
+	case "stream-json":
+		fmt.Fprintln(stderr, "gg: --output-format stream-json is not implemented yet")
+		return 2
+	default:
+		fmt.Fprintf(stderr, "gg: invalid --output-format %q (want text or json)\n", outputFormat)
+		return 2
+	}
+	if inputFormat != "text" {
+		if inputFormat == "stream-json" || inputFormat == "json" {
+			fmt.Fprintln(stderr, "gg: --input-format other than text is not implemented yet")
+			return 2
+		}
+		fmt.Fprintf(stderr, "gg: invalid --input-format %q (want text)\n", inputFormat)
+		return 2
+	}
+	if timeout < 0 {
+		fmt.Fprintln(stderr, "gg: --print-timeout must be >= 0")
+		return 2
+	}
+	// shortcut: slash commands are not implemented yet, so leading "/" prompts are always passed literally.
+	_ = disableSlash
+	if !offline {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("GG_OFFLINE"))) {
+		case "1", "true", "yes":
+			offline = true
+		}
+	}
+	if strings.TrimSpace(cwd) == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(stderr, "gg: resolve working directory: %v\n", err)
+			return 1
+		}
+		cwd = wd
+	}
+
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	defer store.Close()
+	registry, err := daemon.OpenModelRegistry(daemon.ModelRegistryOptions{})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	v, err := vault.New(vault.Options{})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if err := v.Unlock(nil); err != nil {
+		return fail(stderr, err)
+	}
+	perms, err := daemon.NewPermissionEngine(cwd, daemon.PermissionEngineOptions{})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	var approver daemon.PermissionApprover
+	if skipPermissions {
+		approver = func(ctx context.Context, req daemon.PermissionRequest, d daemon.Decision) (bool, error) {
+			return true, nil
+		}
+	}
+	tools, err := daemon.NewToolExecutor(daemon.ToolExecutorOptions{
+		Workspace:   cwd,
+		Permissions: perms,
+		Approver:    approver,
+		Shell:       shell,
+	})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	checkpoints, err := daemon.NewCheckpointEngine(daemon.CheckpointEngineOptions{
+		Store:     store,
+		Workspace: cwd,
+	})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	agent, err := daemon.NewAgent(daemon.AgentOptions{
+		Store:       store,
+		Models:      registry,
+		Chat:        v,
+		Tools:       tools,
+		Checkpoints: checkpoints,
+	})
+	if err != nil {
+		return fail(stderr, err)
+	}
+
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	res, err := agent.RunTurn(ctx, daemon.TurnInput{
+		ConversationID: conversation,
+		Prompt:         prompt,
+		Model:          model,
+		Offline:        offline,
+	})
+	if err != nil {
+		return fail(stderr, err)
+	}
+
+	if outputFormat == "json" {
+		data, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			return fail(stderr, err)
+		}
+		fmt.Fprintln(stdout, string(data))
+		return 0
+	}
+	if strings.HasSuffix(res.Text, "\n") {
+		fmt.Fprint(stdout, res.Text)
+	} else {
+		fmt.Fprintln(stdout, res.Text)
+	}
+	badge := res.Attribution
+	if badge == "" {
+		badge = "Model -> " + res.ModelID
+	}
+	fmt.Fprintf(stderr, "%s | tokens in=%d out=%d cacheRead=%d cacheWrite=%d | cost=$%.6f\n",
+		badge, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheReadTokens, res.Usage.CacheWriteTokens, res.CostUSD)
+	return 0
+}
+
+func fail(stderr io.Writer, err error) int {
+	fmt.Fprintf(stderr, "gg: %v\n", err)
+	return 1
+}

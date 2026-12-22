@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,12 @@ const (
 	maxProviderErrorBody = 64 << 10
 	maxProviderRespBody  = 32 << 20
 	maxProviderMsgLen    = 512
+	maxChatTools         = 64
+	maxToolNameLen       = 128
+	maxToolDescLen       = 2048
+	maxToolCallIDLen     = 200
+	maxToolArgsLen       = 1 << 20
+	maxToolCallsPerMsg   = 64
 )
 
 // Usage is normalized token usage. InputTokens is uncached input only; cached
@@ -43,6 +50,24 @@ type Usage struct {
 type ChatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// ToolCalls is set on assistant messages; ToolCallID on role "tool" messages.
+	ToolCalls  []ToolCall `json:"toolCalls,omitempty"`
+	ToolCallID string     `json:"toolCallId,omitempty"`
+}
+
+// ToolDefinition describes a tool the model may call. Parameters is a JSON
+// Schema object.
+type ToolDefinition struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+// ToolCall is a model-requested tool invocation. Arguments is a JSON object.
+type ToolCall struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
 }
 
 type ChatRequest struct {
@@ -54,14 +79,17 @@ type ChatRequest struct {
 	StopSequences        []string
 	ReasoningEffort      string
 	ThinkingBudgetTokens int
+	Tools                []ToolDefinition
 }
 
 type ChatResponse struct {
-	Text            string   `json:"text"`
-	Reasoning       string   `json:"reasoning,omitempty"`
-	StopReason      string   `json:"stopReason,omitempty"`
-	Usage           Usage    `json:"usage"`
-	ReportedCostUSD *float64 `json:"reportedCostUsd,omitempty"`
+	Text            string     `json:"text"`
+	Reasoning       string     `json:"reasoning,omitempty"`
+	StopReason      string     `json:"stopReason,omitempty"`
+	ToolCalls       []ToolCall `json:"toolCalls,omitempty"`
+	Usage           Usage      `json:"usage"`
+	ReportedCostUSD *float64   `json:"reportedCostUsd,omitempty"`
+	Provider        string     `json:"provider,omitempty"`
 }
 
 // ProviderError describes a non-2xx response from a provider. It never carries
@@ -152,13 +180,66 @@ func validateChatRequest(req *ChatRequest) error {
 	for i := range req.Messages {
 		m := &req.Messages[i]
 		m.Role = strings.ToLower(strings.TrimSpace(m.Role))
+		if len(m.Content) > maxChatContentLen || !utf8.ValidString(m.Content) {
+			return fmt.Errorf("%w: invalid message content", ErrInvalidInput)
+		}
 		switch m.Role {
-		case "system", "user", "assistant":
+		case "system", "user":
+			if m.Content == "" || len(m.ToolCalls) > 0 || m.ToolCallID != "" {
+				return fmt.Errorf("%w: invalid %s message", ErrInvalidInput, m.Role)
+			}
+		case "assistant":
+			if m.Content == "" && len(m.ToolCalls) == 0 {
+				return fmt.Errorf("%w: invalid message content", ErrInvalidInput)
+			}
+			if m.ToolCallID != "" {
+				return fmt.Errorf("%w: assistant message cannot carry toolCallId", ErrInvalidInput)
+			}
+			if len(m.ToolCalls) > maxToolCallsPerMsg {
+				return fmt.Errorf("%w: too many tool calls", ErrInvalidInput)
+			}
+			seen := make(map[string]bool, len(m.ToolCalls))
+			for j := range m.ToolCalls {
+				if err := validateToolCall(&m.ToolCalls[j]); err != nil {
+					return err
+				}
+				if seen[m.ToolCalls[j].ID] {
+					return fmt.Errorf("%w: duplicate tool call id", ErrInvalidInput)
+				}
+				seen[m.ToolCalls[j].ID] = true
+			}
+		case "tool":
+			if m.Content == "" {
+				return fmt.Errorf("%w: invalid message content", ErrInvalidInput)
+			}
+			if err := validateToolCallID(m.ToolCallID); err != nil {
+				return err
+			}
+			if len(m.ToolCalls) > 0 {
+				return fmt.Errorf("%w: tool result message cannot carry tool calls", ErrInvalidInput)
+			}
 		default:
 			return fmt.Errorf("%w: invalid message role %q", ErrInvalidInput, m.Role)
 		}
-		if m.Content == "" || len(m.Content) > maxChatContentLen || !utf8.ValidString(m.Content) {
-			return fmt.Errorf("%w: invalid message content", ErrInvalidInput)
+	}
+	if len(req.Tools) > maxChatTools {
+		return fmt.Errorf("%w: too many tools", ErrInvalidInput)
+	}
+	seenTools := make(map[string]bool, len(req.Tools))
+	for i := range req.Tools {
+		t := &req.Tools[i]
+		if err := validateToolName(t.Name); err != nil {
+			return err
+		}
+		if seenTools[t.Name] {
+			return fmt.Errorf("%w: duplicate tool %q", ErrInvalidInput, t.Name)
+		}
+		seenTools[t.Name] = true
+		if len(t.Description) > maxToolDescLen || !utf8.ValidString(t.Description) || strings.ContainsRune(t.Description, 0) {
+			return fmt.Errorf("%w: invalid tool description", ErrInvalidInput)
+		}
+		if err := normalizeJSONObject(&t.Parameters, "tool parameters"); err != nil {
+			return err
 		}
 	}
 	if req.MaxOutputTokens < 0 || req.MaxOutputTokens > 2_000_000 {
@@ -325,4 +406,55 @@ func decodeProviderJSON(r io.Reader, dst any) error {
 
 func validCost(f float64) bool {
 	return !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0
+}
+
+func validateToolName(name string) error {
+	if name == "" || len(name) > maxToolNameLen || !utf8.ValidString(name) {
+		return fmt.Errorf("%w: invalid tool name", ErrInvalidInput)
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+			return fmt.Errorf("%w: invalid tool name", ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
+func validateToolCallID(id string) error {
+	if id == "" || len(id) > maxToolCallIDLen || !utf8.ValidString(id) || hasControl(id) || strings.ContainsAny(id, " \t") {
+		return fmt.Errorf("%w: invalid tool call id", ErrInvalidInput)
+	}
+	return nil
+}
+
+func validateToolCall(tc *ToolCall) error {
+	if err := validateToolCallID(tc.ID); err != nil {
+		return err
+	}
+	if err := validateToolName(tc.Name); err != nil {
+		return err
+	}
+	return normalizeJSONObject(&tc.Arguments, "tool arguments")
+}
+
+// normalizeJSONObject requires *raw to be a JSON object of bounded size and
+// replaces it with compact JSON.
+func normalizeJSONObject(raw *json.RawMessage, what string) error {
+	trimmed := bytes.TrimSpace(*raw)
+	if len(trimmed) == 0 || len(trimmed) > maxToolArgsLen || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return fmt.Errorf("%w: invalid %s", ErrInvalidInput, what)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return fmt.Errorf("%w: invalid %s", ErrInvalidInput, what)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err != nil {
+		return fmt.Errorf("%w: invalid %s", ErrInvalidInput, what)
+	}
+	if compact.Len() > maxToolArgsLen {
+		return fmt.Errorf("%w: invalid %s", ErrInvalidInput, what)
+	}
+	*raw = append(json.RawMessage(nil), compact.Bytes()...)
+	return nil
 }

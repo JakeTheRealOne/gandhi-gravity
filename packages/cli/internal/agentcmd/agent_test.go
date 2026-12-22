@@ -1,0 +1,321 @@
+package agentcmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
+)
+
+const testSecret = "sk-headless-secret-123456"
+
+type headlessEnv struct {
+	ws     string
+	server *httptest.Server
+	mu     sync.Mutex
+	hits   int
+	toolMs []string
+}
+
+func setupHeadless(t *testing.T) *headlessEnv {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GG_OFFLINE", "")
+	passFile := filepath.Join(t.TempDir(), "passphrase")
+	if err := os.WriteFile(passFile, []byte("headless-test-passphrase\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(passFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GG_VAULT_PASSPHRASE_FILE", passFile)
+
+	env := &headlessEnv{ws: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(env.ws, "note.txt"), []byte("hello tool\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.server = httptest.NewServer(http.HandlerFunc(env.handle))
+	t.Cleanup(env.server.Close)
+
+	// Store a real key in the encrypted vault pointing at the fake provider.
+	v, err := vault.New(vault.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Unlock(nil); err != nil {
+		t.Fatal(err)
+	}
+	key, err := v.AddKey(vault.AddKeyInput{Provider: "openai", Secret: testSecret, BaseURL: env.server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := daemon.OpenModelRegistry(daemon.ModelRegistryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reg.Upsert(daemon.ModelProfile{
+		ID:              "openai/test-model",
+		Label:           "Test Model",
+		ProviderAdapter: "openai",
+		VaultKeyID:      key.KeyID,
+		ModelSlug:       "test-model",
+		Capabilities:    daemon.ModelCapabilities{Tools: true},
+		PricingPer1MTokensUSD: daemon.PricingPer1M{
+			Input: 1, Output: 2,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func (e *headlessEnv) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+testSecret {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	var body struct {
+		Model    string `json:"model"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	e.mu.Lock()
+	e.hits++
+	hit := e.hits
+	e.mu.Unlock()
+
+	userText := ""
+	lastRole, lastContent := "", ""
+	for _, m := range body.Messages {
+		if s, ok := m.Content.(string); ok {
+			if m.Role == "user" && userText == "" {
+				userText = s
+			}
+			lastRole, lastContent = m.Role, s
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	usage := `"usage":{"prompt_tokens":100,"completion_tokens":20}`
+	if lastRole == "tool" {
+		e.mu.Lock()
+		e.toolMs = append(e.toolMs, lastContent)
+		e.mu.Unlock()
+		if strings.Contains(lastContent, "hello tool") && strings.Contains(lastContent, `"isError":false`) {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"final answer"},"finish_reason":"stop"}],`+usage+`}`)
+		} else {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"denied final"},"finish_reason":"stop"}],`+usage+`}`)
+		}
+		return
+	}
+	switch {
+	case userText == "read note" || userText == "deny read":
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}],`+usage+`}`)
+	case userText == "slow":
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"slow answer"},"finish_reason":"stop"}],`+usage+`}`)
+	default:
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"hello json"},"finish_reason":"stop"}],`+usage+`}`)
+	}
+	_ = hit
+}
+
+func runHeadless(t *testing.T, cwd string, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	code := Run(args, cwd, strings.NewReader(""), &out, &errBuf)
+	return code, out.String(), errBuf.String()
+}
+
+func TestHeadlessToolFlowText(t *testing.T) {
+	env := setupHeadless(t)
+	code, out, errOut := runHeadless(t, env.ws, "-p", "read note", "--model", "openai/test-model", "--dangerously-skip-permissions")
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if out != "final answer\n" {
+		t.Fatalf("stdout = %q", out)
+	}
+	for _, want := range []string{"Model -> openai/test-model", "tokens in=200 out=40", "cost=$0.000280"} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("stderr missing %q: %q", want, errOut)
+		}
+	}
+	if strings.Contains(out+errOut, testSecret) {
+		t.Fatal("secret leaked in output")
+	}
+	env.mu.Lock()
+	msgs := append([]string(nil), env.toolMs...)
+	env.mu.Unlock()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "hello tool") {
+		t.Fatalf("tool messages = %q", msgs)
+	}
+
+	// Transcript persists user, tool, assistant entries with no secret leak.
+	home := os.Getenv("HOME")
+	var transcript []byte
+	err := filepath.Walk(filepath.Join(home, ".gandhi-gravity", "data", "brain"), func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && info.Name() == "transcript.jsonl" {
+			raw, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return readErr
+			}
+			transcript = raw
+		}
+		return nil
+	})
+	if err != nil || len(transcript) == 0 {
+		t.Fatalf("read transcript: %v (len=%d)", err, len(transcript))
+	}
+	for _, want := range []string{`"role":"user"`, `"role":"tool"`, `"role":"assistant"`, "final answer"} {
+		if !strings.Contains(string(transcript), want) {
+			t.Fatalf("transcript missing %q: %s", want, transcript)
+		}
+	}
+	if strings.Contains(string(transcript), testSecret) {
+		t.Fatal("secret leaked into transcript")
+	}
+	modelsRaw, err := os.ReadFile(filepath.Join(home, ".gandhi-gravity", "config", "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(modelsRaw), testSecret) {
+		t.Fatal("secret leaked into models.json")
+	}
+}
+
+func TestHeadlessApprovalDeniedAndSkipped(t *testing.T) {
+	env := setupHeadless(t)
+	code, out, errOut := runHeadless(t, env.ws, "-p", "deny read", "--model", "openai/test-model")
+	if code != 0 || out != "denied final\n" {
+		t.Fatalf("denied run exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	env.mu.Lock()
+	msgs := append([]string(nil), env.toolMs...)
+	env.mu.Unlock()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "approval required") || strings.Contains(msgs[0], "hello tool") {
+		t.Fatalf("denied tool message = %q", msgs)
+	}
+
+	env.mu.Lock()
+	env.toolMs = nil
+	env.mu.Unlock()
+	code, out, errOut = runHeadless(t, env.ws, "-p", "deny read", "--model", "openai/test-model", "--dangerously-skip-permissions")
+	if code != 0 || out != "final answer\n" {
+		t.Fatalf("skipped run exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if strings.Contains(out+errOut, testSecret) {
+		t.Fatal("secret leaked")
+	}
+}
+
+func TestHeadlessJSONOutput(t *testing.T) {
+	env := setupHeadless(t)
+	code, out, errOut := runHeadless(t, env.ws, "--print", "say hi", "--model", "openai/test-model", "--output-format", "json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("exit=%d stderr=%q", code, errOut)
+	}
+	var res daemon.TurnResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("json output: %v: %s", err, out)
+	}
+	if res.Text != "hello json" || res.ModelID != "openai/test-model" || res.Provider != "openai" ||
+		res.Iterations != 1 || res.Usage.InputTokens != 100 || res.Usage.OutputTokens != 20 ||
+		math.Abs(res.CostUSD-0.00014) > 1e-12 || len(res.Checkpoints) != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	conv, err := store.GetConversation(res.ConversationID)
+	if err != nil {
+		t.Fatalf("conversation not persisted: %v", err)
+	}
+	if conv.Model != "openai/test-model" || conv.Title != "say hi" {
+		t.Fatalf("conversation = %+v", conv)
+	}
+	if !strings.Contains(out, `"conversationId"`) || strings.Contains(out, testSecret) {
+		t.Fatalf("json output shape/leak: %s", out)
+	}
+}
+
+func TestHeadlessTimeoutOfflineAndArgErrors(t *testing.T) {
+	env := setupHeadless(t)
+
+	code, out, errOut := runHeadless(t, env.ws, "-p", "slow", "--model", "openai/test-model", "--print-timeout", "50ms")
+	if code != 1 || out != "" || !strings.Contains(errOut, "gg:") {
+		t.Fatalf("timeout exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	env.mu.Lock()
+	hitsBefore := env.hits
+	env.mu.Unlock()
+	code, out, errOut = runHeadless(t, env.ws, "-p", "say hi", "--model", "openai/test-model", "--offline")
+	if code != 1 || !strings.Contains(errOut, "offline mode blocks") {
+		t.Fatalf("offline exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	t.Setenv("GG_OFFLINE", "1")
+	code, out, errOut = runHeadless(t, env.ws, "-p", "say hi", "--model", "openai/test-model")
+	if code != 1 || !strings.Contains(errOut, "offline mode blocks") {
+		t.Fatalf("env offline exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	t.Setenv("GG_OFFLINE", "")
+	env.mu.Lock()
+	hitsAfter := env.hits
+	env.mu.Unlock()
+	if hitsAfter != hitsBefore {
+		t.Fatalf("offline mode contacted provider: %d -> %d", hitsBefore, hitsAfter)
+	}
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"stream json", []string{"-p", "hi", "--output-format", "stream-json"}, "not implemented"},
+		{"input json", []string{"-p", "hi", "--input-format", "json"}, "not implemented"},
+		{"bad output format", []string{"-p", "hi", "--output-format", "xml"}, "invalid --output-format"},
+		{"missing prompt", []string{"--model", "openai/test-model"}, "-p requires a prompt"},
+		{"unknown flag", []string{"-p", "hi", "--nope"}, "flag provided but not defined"},
+		{"extra arg", []string{"-p", "hi", "extra"}, "unexpected argument"},
+		{"negative timeout", []string{"-p", "hi", "--print-timeout", "-1s"}, "must be >= 0"},
+	}
+	for _, tc := range cases {
+		code, _, errOut := runHeadless(t, env.ws, tc.args...)
+		if code != 2 || !strings.Contains(errOut, tc.want) {
+			t.Errorf("%s: exit=%d stderr=%q (want %q)", tc.name, code, errOut, tc.want)
+		}
+	}
+	code, out, errOut = runHeadless(t, env.ws, "--help")
+	if code != 0 || out != "" || !strings.Contains(errOut, "Usage: gg -p") {
+		t.Fatalf("help exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	code, _, errOut = runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model", "--conversation", "missing")
+	if code != 1 || !strings.Contains(errOut, "gg:") {
+		t.Fatalf("bad conversation exit=%d stderr=%q", code, errOut)
+	}
+}
