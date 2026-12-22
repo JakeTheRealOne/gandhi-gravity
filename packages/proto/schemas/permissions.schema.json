@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gandhi-gravity.org/schemas/v1/permissions.json",
+  "title": "Permission scopes (settings.json / admin_settings.json permissions.allow|ask|deny)",
+  "description": "Rule strings use action(target) syntax for actions read_file, write_file, read_url, execute_url, download_url, command, mcp (PRD-SEC-001). Precedence is strict Deny > Ask > Allow across admin ceiling, Shared, Project, and Global scopes; uncovered actions default to ask.",
+  "type": "object",
+  "properties": {
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": { "type": "array", "items": { "$ref": "#/$defs/rule" } },
+        "ask": { "type": "array", "items": { "$ref": "#/$defs/rule" } },
+        "deny": { "type": "array", "items": { "$ref": "#/$defs/rule" } }
+      }
+    }
+  },
+  "$defs": {
+    "rule": {
+      "type": "string",
+      "pattern": "^(read_file|write_file|read_url|execute_url|download_url|command|mcp)\\(.+\\)$"
+    }
+  }
+}
