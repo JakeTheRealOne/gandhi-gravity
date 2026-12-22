@@ -127,6 +127,37 @@ This file records what has actually been implemented, the decisions behind it, a
 * `shortcut:` `models.json` cross-process last-writer-wins lock; ledger cross-DB summary update; `RecordUsage` doesn't bump conversation `update_time`.
 * TypeScript bindings for schemas/proto.
 
+### PRD-SEC-001 — Deterministic `Deny > Ask > Allow` Permission Engine (2026-12-22, commit `2ebf10d`)
+
+**Shipped:**
+* `packages/daemon/permissions.go` — rule loading/parsing, scope precedence, file/URL/command/mcp evaluators, wildcard matchers.
+* `packages/daemon/shell.go` — conservative shell command analyzer (segments, substitutions, wrappers, env-hijack/redirection flags).
+* `packages/proto/schemas/permissions.schema.json` — rule file contract.
+* `packages/daemon/permissions_test.go` — precedence/scopes, config errors, command hardening, file paths/symlinks, URL/localhost isolation, MCP, glob matchers.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Actions:** exactly `read_file`, `write_file`, `read_url`, `execute_url`, `download_url`, `command`, `mcp`. Rule syntax `action(target)` (opening `(` first, final `)`; target trimmed, non-empty, no control chars). Action names case-insensitive; targets are glob patterns with `*` any sequence, `?` one rune, `\` escapes.
+* **Scope files:** each file is JSON with `permissions.{deny,ask,allow}` arrays of rule strings; other top-level fields are ignored so the same file can hold other settings. Missing files are skipped; malformed JSON/rules return an error from `Evaluate` (callers **must fail closed** as Deny). Rules are reloaded on every `Evaluate` call (edits apply hot). Default paths:
+  * **admin** (ceiling): `/etc/gandhi-gravity/admin_settings.json` or `%ProgramData%\GandhiGravity\admin_settings.json`
+  * **shared**: `<workspace>/.agents/shared-settings.json`
+  * **project**: `<workspace>/.agents/settings.json`
+  * **global**: `~/.gandhi-gravity/config/settings.json`
+  Load order admin → shared → project → global; `PermissionEngineOptions` overrides any path (tests/UI use it).
+* **Precedence:** strict **Deny > Ask > Allow** across every matching rule in every scope (admin deny/ask can never be overridden by lower allows). No matching rule defaults to **Ask** (`no matching rule`). Effects are resolved by ranking, not first-match, so rule list order does not change the outcome. `Decision` carries `Effect`, `Action`, `Target`, matched `Rule`+`Scope` (or empty for default/hardening), and `Reason`.
+* **Command evaluator:** analyzer splits top-level `;`, `&&`, `||`, `|`, `&`, newline respecting single quotes, double-quote escapes, and escapes; extracts `$(...)` (including inside double quotes) and backticks; every nested script is recursively analyzed (max depth 8) and **each segment** must independently be allowed. Shell wrappers are unpacked: `bash/sh/zsh/dash/ksh` with any combined short flag containing `c` (`-c`, `-lc`, …), `pwsh/powershell` `-c`/`-command`, `cmd/cmd.exe` `/c`/`/k`, and `eval` args; encoded PowerShell flags (`-enc*`, `-e`, `-ec`) mark the command **opaque** → Ask. Rule match is applied per segment against rules normalized for whitespace; the full raw command can only trip deny/ask rules (it can never single-handedly grant allow for a compound command). Hardening flags escalate to Ask unless a deny rule matched: sensitive env assignments (`LD_PRELOAD`, `LD_*`, `DYLD_*`, `PATH`, `BASH_ENV`, `ENV`, `IFS`, `CDPATH`, `SHELLOPTS`) or `$IFS`/`${IFS}`; unquoted redirections `<`, `>`, `>>`, heredoc, process substitution (fd dups `>&`/`<&` are not flagged); opaque wrappers. Unterminated quotes/substitutions/backticks return an error.
+* **File evaluator:** targets resolve relative to the canonical workspace, `filepath.Clean`, and symlinks are resolved best-effort (deepest existing ancestor) **before** matching so symlink escapes do not match workspace allow patterns. Rule patterns are canonicalized the same way (relative joined to workspace); matching is slash-separated path globs where `*`/`?` stay within one segment and `**` spans zero or more segments; rule target `*` matches any path. Windows matching is case-folded.
+* **URL evaluator:** targets must be `http`/`https` URLs with host, no userinfo, no fragment, no control/whitespace, valid port; effective default ports (80/443) are compared explicitly. Full URL rules pin scheme+host+port (+path/query pattern); shorthand rules without `://` (e.g. `localhost:3000/*`) match http or https with that exact port and host pattern. A rule **omitting the port** only matches default ports (80/443) — it never grants arbitrary localhost/custom ports. `localhost:3000/*` matches `localhost:3000` only, not `127.0.0.1`, `localhost:3001`, or `localhost.evil.com`; host patterns may use wildcards (`*.cdn.example.com`). Query is matched only when the rule includes `?query`; otherwise path alone is compared.
+* **MCP evaluator:** simple wildcard match on the target string (e.g. `github:issues:*`).
+
+**Tests:** `packages/daemon/permissions_test.go` covers no-rule defaults, admin/shared/project/global precedence and hot reload, ignored extra settings fields, 8 malformed-config cases, compound/pipeline/subshell/backtick/wrapper/encoded/env/redirection handling, symlink/workspace-relative/double-star file paths, localhost port isolation + URL scheme/path/query validation, MCP, and wildcard/path glob unit cases.
+
+**Deferred / follow-ups / shortcuts:**
+* No integration into a tool loop or agent runtime yet; no approval UI/remote synchronization; no `/permissions` CLI/manage command.
+* Workspace Trust / Restricted Mode (PRD-SEC-002) is not implemented, so workspace `.agents` rule files are always loaded for now.
+* Admin policy fields beyond permissions (allowed provider base URLs, sandbox requirement, MCP allowlists, relay URL — PRD-GOV-001) belong to later slices.
+* Shell analyzer is conservative, not a full POSIX AST: scripts invoked by file (`bash script.sh`), aliases/functions, and code builtins (`python -c`, `node -e`, …) are not inspected; they still require an explicit matching command rule (default Ask). Encoded/opaque PowerShell is forced to Ask. Windows configurable execution shell selection is a later slice.
+* `Evaluate` returns config errors; any caller must treat an error as Deny.
+
 ---
 
 ## 3. Conventions for New Slices
@@ -140,7 +171,8 @@ This file records what has actually been implemented, the decisions behind it, a
 
 1. ~~Daemon unified store + `ConversationService` (PRD-CAP-001)~~ — done (`0592cde`).
 2. ~~Model registry + provider normalization adapters + token/cost ledger (PRD-MOD-001, PRD-OSS-004)~~ — done (`f9a1649`).
-3. Permission engine (`Deny > Ask > Allow`) + built-in tool loop.
-4. Shadow-tree 5-mode checkpoints (PRD-CAP-005).
-5. CLI headless `gg -p`.
-6. UI theme tokens + CMP primitives, then desktop/web-remote.
+3. ~~Permission engine (`Deny > Ask > Allow`) (PRD-SEC-001)~~ — done (`2ebf10d`).
+4. Built-in tool loop (`read_file`, `write_file`, `edit_file`, `run_command` through the permission engine + configurable execution shell).
+5. Shadow-tree 5-mode checkpoints (PRD-CAP-005).
+6. CLI headless `gg -p`.
+7. UI theme tokens + CMP primitives, then desktop/web-remote.
