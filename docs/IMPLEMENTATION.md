@@ -158,6 +158,31 @@ This file records what has actually been implemented, the decisions behind it, a
 * Shell analyzer is conservative, not a full POSIX AST: scripts invoked by file (`bash script.sh`), aliases/functions, and code builtins (`python -c`, `node -e`, …) are not inspected; they still require an explicit matching command rule (default Ask). Encoded/opaque PowerShell is forced to Ask. Windows configurable execution shell selection is a later slice.
 * `Evaluate` returns config errors; any caller must treat an error as Deny.
 
+### FSD §7.1 — Built-in Tool Loop (2026-12-22, commit `05edf38`)
+
+**Shipped:**
+* `packages/daemon/shell_resolve.go` (+ test) — configurable shell resolution (`ShellSpec`, `ResolveShell`).
+* `packages/daemon/tools.go` — `ToolExecutor`, `ToolCall`/`ToolResult`, approval hook, `RunToolCalls` transcript recording, `BuiltinToolDefinitions` schemas.
+* `packages/daemon/tools_file.go` — `read_file`, `write_file`, `edit_file` (atomic writes).
+* `packages/daemon/tools_command.go` — `run_command` with workspace-confined cwd, timeout, bounded output capture.
+* `packages/daemon/tools_test.go` — pagination, approvals, deny/config fail-closed, atomic edits, command execution, cwd/shell errors, transcript recording, definitions.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Shell resolver:** `shell` setting accepts `auto` (default), `pwsh`, `powershell`, `bash`, `zsh`, `sh`, `cmd`, `wsl`, or an explicit path. `auto` picks `pwsh → powershell → cmd` on Windows and `bash → zsh → sh` elsewhere. Spec args: PowerShell/pwsh `-NoProfile -NonInteractive -Command`; cmd `/d /s /c`; wsl `-- sh -c`; bash/zsh/sh/custom `-c`; custom paths map by basename (`pwsh`/`powershell`/`cmd`) else `-c`. Resolution happens per `run_command` call; never hardcodes Windows PowerShell 5.1.
+* **Executor gating:** `NewToolExecutor` requires a canonical workspace and a `PermissionEngine`. Every tool validates args first, then calls `Permissions.Evaluate`; `Allow` proceeds; `Deny` returns a `Denied` error result; `Ask` calls `Approver(ctx, request, decision)` — missing approver, rejection, error, or any evaluate error fails closed (`Denied`). Tool results never include secrets.
+* **Arguments & IO:** strict JSON decoding (unknown fields/trailing data rejected); paths resolve relative to workspace and follow symlinks best-effort (`workspacePath`), matching the permission engine. Tool failures are `ToolResult{IsError:true}` rather than Go errors.
+* **`read_file`:** args `path`, `offset` (0-based lines skipped), `limit` (default and max 800); output JSON `{path, offset, content, hasMore, nextOffset?}`; byte ceiling 45 KiB per page; regular files only; scanner line cap 1 MiB (`shortcut:` reject longer lines); offset past EOF returns empty content.
+* **`write_file`:** args `path`, `content` (required, empty allowed; ≤16 MiB); atomic temp+fsync+rename, creates parent dirs, preserves existing mode else `0644`; gated as `write_file`.
+* **`edit_file`:** args `path`, `edits` (1–1000 `{oldText,newText}`); each `oldText` must match **exactly once** at the time it is applied; edits applied sequentially in memory and written atomically only if all succeed; preserves mode; gated as `write_file`; file/result ≤16 MiB.
+* **`run_command`:** args `command`, optional `cwd` (canonical path must resolve inside workspace; default workspace), optional `timeoutMs` (default 120 s, allowed 100 ms–10 min); permission action `command` on the raw command string; runs resolved shell with `exec.CommandContext`; stdout/stderr captured separately with 256 KiB caps + truncation flags; output JSON `{command, cwd, shell, exitCode, stdout, stderr, stdoutTruncated?, stderrTruncated?, timedOut?, durationMs}`; `IsError` when exit ≠ 0 or timed out. `shortcut:` timeout kills only the direct shell process (no process-group/job-object cleanup); async/background task APIs (`WaitMsBeforeAsync`, `NotificationTimeoutSeconds`, `IsDaemon`) are not implemented.
+* **Transcript loop helper:** `RunToolCalls` executes calls sequentially and appends `role: "tool"` transcript entries with text `tool result: <ToolResult JSON>` via `Store.AppendTranscript`; append errors are returned via `errors.Join` while results are still returned. No LLM tool-calling loop yet — `BuiltinToolDefinitions()` exposes the four tool JSON schemas for the next adapter slice.
+
+**Deferred / follow-ups / shortcuts:**
+* Model-facing tool-calling in provider adapters (OpenAI `tools`/`tool_calls`, Anthropic `tool_use`) and a multi-turn agent loop with auto-routing/approval UI; no model/agent runtime yet.
+* Other FSD §7.1 tools: `manage_task`, `schedule`, `ask_question`, `update_focus`, `update_steps`, `search_web`, `search_marketplace`, `list_plugin_accounts`, LSP queries, artifact metadata in `brain/<id>/`.
+* OS sandbox confinement (PRD-SEC-002), Workspace Trust/Restricted Mode, approval card/remote sync, background command persistence, shell resolver caching.
+* `read_file` 1 MiB single-line cap; `run_command` child-process cleanup; TOCTOU between permission canonicalization and file open/write (sandbox slice should close).
+
 ---
 
 ## 3. Conventions for New Slices
@@ -172,7 +197,7 @@ This file records what has actually been implemented, the decisions behind it, a
 1. ~~Daemon unified store + `ConversationService` (PRD-CAP-001)~~ — done (`0592cde`).
 2. ~~Model registry + provider normalization adapters + token/cost ledger (PRD-MOD-001, PRD-OSS-004)~~ — done (`f9a1649`).
 3. ~~Permission engine (`Deny > Ask > Allow`) (PRD-SEC-001)~~ — done (`2ebf10d`).
-4. Built-in tool loop (`read_file`, `write_file`, `edit_file`, `run_command` through the permission engine + configurable execution shell).
+4. ~~Built-in tool loop (`read_file`, `write_file`, `edit_file`, `run_command` through the permission engine + configurable execution shell)~~ — done (`05edf38`).
 5. Shadow-tree 5-mode checkpoints (PRD-CAP-005).
 6. CLI headless `gg -p`.
 7. UI theme tokens + CMP primitives, then desktop/web-remote.
