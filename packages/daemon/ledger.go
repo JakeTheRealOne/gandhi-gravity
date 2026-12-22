@@ -13,6 +13,9 @@ import (
 const (
 	ledgerFileName = "cost_ledger.sqlite"
 	ledgerVersion  = 1
+
+	maxTokensPerEntry  = 1_000_000_000
+	maxCostUSDPerEntry = 1_000_000.0
 )
 
 const (
@@ -135,22 +138,36 @@ func (s *Store) RecordUsage(in RecordUsageInput) (LedgerEntry, error) {
 	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ReasoningTokens < 0 || u.CacheReadTokens < 0 || u.CacheWriteTokens < 0 {
 		return LedgerEntry{}, fmt.Errorf("%w: token counts must be non-negative", ErrInvalidInput)
 	}
+	if u.InputTokens > maxTokensPerEntry || u.OutputTokens > maxTokensPerEntry ||
+		u.ReasoningTokens > maxTokensPerEntry || u.CacheReadTokens > maxTokensPerEntry || u.CacheWriteTokens > maxTokensPerEntry {
+		return LedgerEntry{}, fmt.Errorf("%w: token count out of range", ErrInvalidInput)
+	}
 	p := in.Pricing
 	if !validFloat(p.Input) || !validFloat(p.Output) || !validFloat(p.CacheRead) || !validFloat(p.CacheWrite) ||
-		p.Input < 0 || p.Output < 0 || p.CacheRead < 0 || p.CacheWrite < 0 {
+		p.Input < 0 || p.Output < 0 || p.CacheRead < 0 || p.CacheWrite < 0 ||
+		p.Input > maxCostUSDPerEntry || p.Output > maxCostUSDPerEntry || p.CacheRead > maxCostUSDPerEntry || p.CacheWrite > maxCostUSDPerEntry {
 		return LedgerEntry{}, fmt.Errorf("%w: invalid pricing", ErrInvalidInput)
 	}
-	cost := ComputeCostUSD(u, p)
+	estimated := ComputeCostUSD(u, p)
+	if !validFloat(estimated) || estimated < 0 || estimated > maxCostUSDPerEntry {
+		return LedgerEntry{}, fmt.Errorf("%w: cost out of range", ErrInvalidInput)
+	}
+	// Provider-reported cost is untrusted metadata. It is authoritative only
+	// when no local pricing is configured (estimate == 0); otherwise the local
+	// estimate drives cost summaries/spend caps and reported cost is diagnostic.
+	cost := estimated
 	source := costSourceEstimated
 	var reported *float64
 	if in.ReportedCostUSD != nil {
 		r := *in.ReportedCostUSD
-		if !validFloat(r) || r < 0 {
+		if !validFloat(r) || r < 0 || r > maxCostUSDPerEntry {
 			return LedgerEntry{}, fmt.Errorf("%w: invalid reported cost", ErrInvalidInput)
 		}
 		reported = &r
-		cost = r
-		source = costSourceReported
+		if estimated == 0 {
+			cost = r
+			source = costSourceReported
+		}
 	}
 	id, err := newUUID()
 	if err != nil {

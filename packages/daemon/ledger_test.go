@@ -73,7 +73,8 @@ func TestLedgerRecordAndConversationSummary(t *testing.T) {
 	}
 	approx(t, got.TotalUSD, 0.010935)
 
-	// Reported provider cost overrides the estimate.
+	// Provider-reported cost is diagnostic when local pricing is configured:
+	// the local estimate remains authoritative for spend caps/summaries.
 	reported := 0.5
 	u2 := vault.Usage{InputTokens: 10, OutputTokens: 20}
 	e2, err := s.RecordUsage(RecordUsageInput{
@@ -87,16 +88,34 @@ func TestLedgerRecordAndConversationSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecordUsage reported: %v", err)
 	}
-	if e2.CostSource != costSourceReported || e2.CostUSD != 0.5 || e2.ReportedCostUSD == nil || *e2.ReportedCostUSD != 0.5 {
-		t.Fatalf("reported entry = %+v", e2)
+	approx(t, e2.CostUSD, 0.00033) // (10*3 + 20*15)/1e6
+	if e2.CostSource != costSourceEstimated || e2.ReportedCostUSD == nil || *e2.ReportedCostUSD != 0.5 {
+		t.Fatalf("diagnostic reported entry = %+v", e2)
 	}
 	got, _ = s.GetConversation(conv.ID)
 	if got.InputTokens != 1010 || got.OutputTokens != 520 || got.CachedTokens != 300 {
 		t.Fatalf("accumulated summary = %+v", got)
 	}
-	approx(t, got.TotalUSD, 0.510935)
+	approx(t, got.TotalUSD, 0.011265)
 
-	// Second conversation + conversation-less usage.
+	// When no local pricing is configured, reported cost is used.
+	reportedZeroPricing := 0.75
+	e3, err := s.RecordUsage(RecordUsageInput{
+		ConversationID:  other.ID,
+		Provider:        "ollama",
+		Model:           "ollama/qwen3-coder:14b",
+		Usage:           vault.Usage{InputTokens: 100, OutputTokens: 100},
+		Pricing:         PricingPer1M{},
+		ReportedCostUSD: &reportedZeroPricing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e3.CostSource != costSourceReported || e3.CostUSD != 0.75 || e3.ReportedCostUSD == nil || *e3.ReportedCostUSD != 0.75 {
+		t.Fatalf("zero-pricing reported entry = %+v", e3)
+	}
+
+	// Second conversation (free local usage) + conversation-less usage.
 	if _, err := s.RecordUsage(RecordUsageInput{
 		ConversationID: other.ID,
 		Provider:       "ollama",
@@ -120,11 +139,11 @@ func TestLedgerRecordAndConversationSummary(t *testing.T) {
 		t.Fatalf("conv ledger = %+v, %v", entries, err)
 	}
 	all, err := s.ListLedgerEntries("")
-	if err != nil || len(all) != 4 {
+	if err != nil || len(all) != 5 {
 		t.Fatalf("all ledger len = %d, err=%v", len(all), err)
 	}
 	otherEntries, err := s.ListLedgerEntries(other.ID)
-	if err != nil || len(otherEntries) != 1 || otherEntries[0].CostUSD != 0 {
+	if err != nil || len(otherEntries) != 2 || otherEntries[0].CostUSD != 0.75 || otherEntries[1].CostUSD != 0 {
 		t.Fatalf("other ledger = %+v, %v", otherEntries, err)
 	}
 
@@ -167,7 +186,12 @@ func TestLedgerValidation(t *testing.T) {
 		{"negative cache tokens", func(in *RecordUsageInput) { in.Usage.CacheReadTokens = -1 }, ErrInvalidInput},
 		{"negative pricing", func(in *RecordUsageInput) { in.Pricing.Output = -1 }, ErrInvalidInput},
 		{"nan pricing", func(in *RecordUsageInput) { in.Pricing.Input = math.NaN() }, ErrInvalidInput},
+		{"absurd pricing", func(in *RecordUsageInput) { in.Pricing.Input = 1e308 }, ErrInvalidInput},
+		{"cost overflow", func(in *RecordUsageInput) { in.Usage.InputTokens = maxTokensPerEntry; in.Pricing.Input = 500000 }, ErrInvalidInput},
+		{"token count too large", func(in *RecordUsageInput) { in.Usage.InputTokens = maxTokensPerEntry + 1 }, ErrInvalidInput},
 		{"negative reported", func(in *RecordUsageInput) { v := -0.1; in.ReportedCostUSD = &v }, ErrInvalidInput},
+		{"absurd reported", func(in *RecordUsageInput) { v := 1e308; in.ReportedCostUSD = &v }, ErrInvalidInput},
+		{"reported over cap", func(in *RecordUsageInput) { v := maxCostUSDPerEntry + 1; in.ReportedCostUSD = &v }, ErrInvalidInput},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

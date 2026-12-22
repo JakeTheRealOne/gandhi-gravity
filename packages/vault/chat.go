@@ -226,9 +226,9 @@ func applyAuthHeaders(req *http.Request, provider, secret string, custom map[str
 	return nil
 }
 
-func providerErrorFromResponse(provider string, resp *http.Response) error {
+func providerErrorFromResponse(e entry, resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProviderErrorBody))
-	pe := &ProviderError{Provider: provider, StatusCode: resp.StatusCode}
+	pe := &ProviderError{Provider: e.Provider, StatusCode: resp.StatusCode}
 	var env struct {
 		Error   json.RawMessage `json:"error"`
 		Message string          `json:"message"`
@@ -242,24 +242,41 @@ func providerErrorFromResponse(provider string, resp *http.Response) error {
 				Code    json.RawMessage `json:"code"`
 			}
 			if json.Unmarshal(env.Error, &detail) == nil && detail.Message != "" {
-				pe.Message = sanitizeProviderMessage(detail.Message)
-				pe.Code = rawCodeOrString(detail.Code)
+				pe.Message = redactSecrets(sanitizeProviderMessage(detail.Message), e)
+				pe.Code = redactSecrets(rawCodeOrString(detail.Code), e)
 				if pe.Code == "" {
-					pe.Code = sanitizeProviderMessage(detail.Type)
+					pe.Code = redactSecrets(sanitizeProviderMessage(detail.Type), e)
 				}
 			} else {
 				var s string
 				if json.Unmarshal(env.Error, &s) == nil {
-					pe.Message = sanitizeProviderMessage(s)
+					pe.Message = redactSecrets(sanitizeProviderMessage(s), e)
 				}
 			}
 		}
 		if pe.Message == "" && env.Message != "" {
-			pe.Message = sanitizeProviderMessage(env.Message)
-			pe.Code = sanitizeProviderMessage(env.Type)
+			pe.Message = redactSecrets(sanitizeProviderMessage(env.Message), e)
+			pe.Code = redactSecrets(sanitizeProviderMessage(env.Type), e)
 		}
 	}
 	return pe
+}
+
+// redactSecrets removes the stored key and custom header values from
+// untrusted provider error text before it reaches callers/logs.
+func redactSecrets(msg string, e entry) string {
+	if msg == "" {
+		return msg
+	}
+	if e.Secret != "" {
+		msg = strings.ReplaceAll(msg, e.Secret, "[REDACTED]")
+	}
+	for _, v := range e.CustomHeaders {
+		if v != "" {
+			msg = strings.ReplaceAll(msg, v, "[REDACTED]")
+		}
+	}
+	return msg
 }
 
 func rawCodeOrString(raw json.RawMessage) string {

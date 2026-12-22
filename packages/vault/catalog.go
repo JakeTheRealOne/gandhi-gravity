@@ -83,7 +83,7 @@ func (v *Vault) ListCatalog(ctx context.Context, keyID string) ([]CatalogModel, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, providerErrorFromResponse(e.Provider, resp)
+		return nil, providerErrorFromResponse(e, resp)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogRespBody+1))
 	if err != nil {

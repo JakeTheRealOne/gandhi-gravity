@@ -288,6 +288,37 @@ func TestChatErrors(t *testing.T) {
 		t.Fatalf("redirect err=%#v targetHits=%d", err, targetHits)
 	}
 
+	// Provider error text echoing the key or custom header values is redacted.
+	echoSecret := "sk-echo-secret-123456"
+	echoHeader := "custom-header-secret-value"
+	srvEcho := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		body := `{"error":{"message":"Invalid Authorization: Bearer ` + echoSecret + ` and header ` + echoHeader + `","type":"auth_error","code":"` + echoSecret + `"}}`
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srvEcho.Close()
+	kecho, err := v.AddKey(AddKeyInput{
+		Provider:      "openai-compatible",
+		Secret:        echoSecret,
+		BaseURL:       srvEcho.URL,
+		CustomHeaders: map[string]string{"X-Custom": echoHeader},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = v.Chat(ctx, kecho.KeyID, ChatRequest{Model: "m", Messages: []ChatMessage{{Role: "user", Content: "hi"}}})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), echoSecret) || strings.Contains(err.Error(), echoHeader) {
+		t.Fatalf("provider error leaks secret/header: %v", err)
+	}
+	pe = nil
+	if !errors.As(err, &pe) || !strings.Contains(pe.Message, "[REDACTED]") || strings.Contains(pe.Code, echoSecret) {
+		t.Fatalf("redacted error = %#v", err)
+	}
+
 	// Hot rotation: next Chat uses the rotated secret without reopening the vault.
 	var expectedSecret = "sk-hot-one-123456"
 	srvRot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

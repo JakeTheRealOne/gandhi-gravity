@@ -94,7 +94,7 @@ func chatAnthropic(ctx context.Context, client *http.Client, e entry, req ChatRe
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ChatResponse{}, providerErrorFromResponse(e.Provider, resp)
+		return ChatResponse{}, providerErrorFromResponse(e, resp)
 	}
 	var out anthropicResponseBody
 	if err := decodeProviderJSON(resp.Body, &out); err != nil {
