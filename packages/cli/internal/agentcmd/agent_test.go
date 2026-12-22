@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/trustcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
 )
@@ -260,6 +261,71 @@ func TestHeadlessJSONOutput(t *testing.T) {
 	}
 	if !strings.Contains(out, `"conversationId"`) || strings.Contains(out, testSecret) {
 		t.Fatalf("json output shape/leak: %s", out)
+	}
+}
+
+func TestHeadlessRestrictedModeIgnoresWorkspaceRules(t *testing.T) {
+	env := setupHeadless(t)
+	agentsDir := filepath.Join(env.ws, ".agents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Repo-controlled rule tries to auto-allow reading note.txt.
+	rule := `{"permissions":{"allow":["read_file(note.txt)"]}}`
+	if err := os.WriteFile(filepath.Join(agentsDir, "settings.json"), []byte(rule), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Untrusted workspace: rule ignored, Ask denied headless.
+	code, out, errOut := runHeadless(t, env.ws, "-p", "deny read", "--model", "openai/test-model")
+	if code != 0 || out != "denied final\n" {
+		t.Fatalf("restricted run exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if !strings.Contains(errOut, "restricted mode") {
+		t.Fatalf("missing restricted mode notice: %q", errOut)
+	}
+	if strings.Contains(out+errOut, testSecret) {
+		t.Fatal("secret leaked")
+	}
+
+	// Minimal JSON output includes the restrictedMode flag and no stderr notice.
+	code, jsonOut, jsonErr := runHeadless(t, env.ws, "-p", "say hi", "--model", "openai/test-model", "--output-format", "json")
+	if code != 0 || jsonErr != "" || !strings.Contains(jsonOut, `"restrictedMode": true`) {
+		t.Fatalf("json restricted exit=%d stderr=%q out=%s", code, jsonErr, jsonOut)
+	}
+
+	// Trust the workspace via the CLI command: its allow rule now applies.
+	var tOut, tErr bytes.Buffer
+	if code := trustcmd.Run([]string{"add"}, env.ws, strings.NewReader(""), &tOut, &tErr); code != 0 {
+		t.Fatalf("trust add exit=%d stderr=%q", code, tErr.String())
+	}
+	code, out, errOut = runHeadless(t, env.ws, "-p", "deny read", "--model", "openai/test-model")
+	if code != 0 || out != "final answer\n" {
+		t.Fatalf("trusted run exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if strings.Contains(errOut, "restricted mode") {
+		t.Fatalf("trusted run still reported restricted mode: %q", errOut)
+	}
+}
+
+func TestHeadlessSandboxFlag(t *testing.T) {
+	env := setupHeadless(t)
+	code, out, errOut := runHeadless(t, env.ws, "-p", "say hi", "--model", "openai/test-model", "--sandbox", "--output-format", "json")
+	if code != 0 {
+		if strings.Contains(errOut, "sandbox unavailable") || strings.Contains(errOut, "requires Windows 11 24H2") || strings.Contains(errOut, "not found") {
+			t.Skipf("sandbox unavailable on this host: %s", errOut)
+		}
+		t.Fatalf("sandbox run exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	var parsed struct {
+		daemon.TurnResult
+		Sandbox string `json:"sandbox"`
+	}
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("json output: %v: %s", err, out)
+	}
+	if parsed.Sandbox == "" || parsed.Text != "hello json" || parsed.Usage.InputTokens != 100 {
+		t.Fatalf("sandbox json = %s", out)
 	}
 }
 

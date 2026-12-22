@@ -23,6 +23,7 @@ type runCommandOutput struct {
 	Command         string `json:"command"`
 	Cwd             string `json:"cwd"`
 	Shell           string `json:"shell"`
+	Sandbox         string `json:"sandbox,omitempty"`
 	ExitCode        int    `json:"exitCode"`
 	Stdout          string `json:"stdout"`
 	Stderr          string `json:"stderr"`
@@ -62,38 +63,63 @@ func (e *ToolExecutor) runCommand(ctx context.Context, raw json.RawMessage) Tool
 
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// shortcut: CommandContext kills only the direct shell process; process groups/job objects need platform-specific cleanup if daemons spawn children.
-	cmd := exec.CommandContext(cmdCtx, shell.Path, shell.CommandArgs(args.Command)...)
-	cmd.Dir = cwd
-	cmd.Env = os.Environ()
 	stdout := &limitedBuffer{limit: maxCommandOutputBytes}
 	stderr := &limitedBuffer{limit: maxCommandOutputBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
+	sandboxKind := ""
+	var exitCode int
+	var timedOut bool
 	start := e.now()
-	runErr := cmd.Run()
-	duration := e.now().Sub(start).Milliseconds()
-	timedOut := errors.Is(cmdCtx.Err(), context.DeadlineExceeded)
-	exitCode := 0
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else if !timedOut {
+	if e.sandbox != nil {
+		sandboxKind = e.sandbox.Kind()
+		// shortcut: sandboxed timeout terminates only the direct shell process; child processes may survive until their job/handle closes.
+		var runErr error
+		exitCode, timedOut, runErr = e.sandbox.Run(cmdCtx, sandboxRunRequest{
+			Shell:   shell,
+			Command: args.Command,
+			Cwd:     cwd,
+			Stdout:  stdout,
+			Stderr:  stderr,
+			Env:     os.Environ(),
+		})
+		if runErr != nil {
 			if ctx.Err() != nil {
 				return toolError(fmt.Sprintf("run_command: %v", ctx.Err()))
 			}
-			return toolError(fmt.Sprintf("run_command: failed to start: %v", runErr))
+			return toolError(fmt.Sprintf("run_command: failed to start sandbox: %v", runErr))
 		}
 		if exitCode == 0 && timedOut {
 			exitCode = -1
 		}
+	} else {
+		// shortcut: CommandContext kills only the direct shell process; process groups/job objects need platform-specific cleanup if daemons spawn children.
+		cmd := exec.CommandContext(cmdCtx, shell.Path, shell.CommandArgs(args.Command)...)
+		cmd.Dir = cwd
+		cmd.Env = os.Environ()
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		runErr := cmd.Run()
+		timedOut = errors.Is(cmdCtx.Err(), context.DeadlineExceeded)
+		if runErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(runErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else if !timedOut {
+				if ctx.Err() != nil {
+					return toolError(fmt.Sprintf("run_command: %v", ctx.Err()))
+				}
+				return toolError(fmt.Sprintf("run_command: failed to start: %v", runErr))
+			}
+			if exitCode == 0 && timedOut {
+				exitCode = -1
+			}
+		}
 	}
+	duration := e.now().Sub(start).Milliseconds()
 	out := runCommandOutput{
 		Command:         args.Command,
 		Cwd:             cwd,
 		Shell:           shell.Name,
+		Sandbox:         sandboxKind,
 		ExitCode:        exitCode,
 		Stdout:          stdout.String(),
 		Stderr:          stderr.String(),

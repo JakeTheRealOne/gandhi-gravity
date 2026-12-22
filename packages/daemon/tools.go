@@ -65,6 +65,7 @@ type ToolExecutorOptions struct {
 	Approver      PermissionApprover
 	Shell         string
 	ShellResolver ShellResolverOptions
+	Sandbox       *Sandbox
 	Now           func() time.Time
 }
 
@@ -76,6 +77,7 @@ type ToolExecutor struct {
 	approver      PermissionApprover
 	shell         string
 	shellResolver ShellResolverOptions
+	sandbox       *Sandbox
 	now           func() time.Time
 }
 
@@ -105,6 +107,7 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 		approver:      opts.Approver,
 		shell:         shell,
 		shellResolver: opts.ShellResolver,
+		sandbox:       opts.Sandbox,
 		now:           now,
 	}, nil
 }

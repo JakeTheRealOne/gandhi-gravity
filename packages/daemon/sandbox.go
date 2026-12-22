@@ -1,0 +1,252 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+)
+
+var ErrSandboxUnavailable = errors.New("daemon: sandbox unavailable")
+
+// SandboxOptions configures OS-level command confinement (PRD-SEC-002):
+// macOS Seatbelt, Linux bubblewrap, or Windows AppContainer.
+type SandboxOptions struct {
+	Workspace string // required existing directory
+	HomeDir   string // optional; defaults to os.UserHomeDir (used for masking)
+	TempDir   string // optional dedicated writable temp dir; created when empty
+	GOOS      string // optional override for tests
+	LookPath  func(string) (string, error)
+}
+
+type Sandbox struct {
+	workspace string
+	homeDir   string
+	tempDir   string
+	tempOwned bool
+	goos      string
+	closed    bool
+	platform  sandboxPlatform
+}
+
+type sandboxRunRequest struct {
+	Shell   ShellSpec
+	Command string
+	Cwd     string
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Env     []string
+}
+
+type sandboxPlatform interface {
+	kind() string
+	run(ctx context.Context, req sandboxRunRequest) (exitCode int, timedOut bool, err error)
+	close() error
+}
+
+// NewSandbox resolves the platform sandbox backend or returns
+// ErrSandboxUnavailable (callers must fail closed rather than run unsandboxed).
+func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
+	goos := strings.TrimSpace(opts.GOOS)
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	ws := strings.TrimSpace(opts.Workspace)
+	if ws == "" {
+		return nil, fmt.Errorf("%w: workspace is required", ErrInvalidInput)
+	}
+	absWS, err := filepath.Abs(ws)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid workspace", ErrInvalidInput)
+	}
+	resolvedWS := filepath.Clean(resolveSymlinksBestEffort(absWS))
+	info, err := os.Stat(resolvedWS)
+	if err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("%w: workspace is not an existing directory", ErrInvalidInput)
+	}
+	look := opts.LookPath
+	if look == nil {
+		look = exec.LookPath
+	}
+	home := strings.TrimSpace(opts.HomeDir)
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
+	if home != "" {
+		if abs, err := filepath.Abs(home); err == nil {
+			home = filepath.Clean(resolveSymlinksBestEffort(abs))
+		}
+	}
+	temp := strings.TrimSpace(opts.TempDir)
+	tempOwned := false
+	if temp == "" {
+		dir, err := os.MkdirTemp("", "gg-sandbox-*")
+		if err != nil {
+			return nil, fmt.Errorf("daemon: create sandbox temp dir: %w", err)
+		}
+		temp = dir
+		tempOwned = true
+	} else {
+		if err := os.MkdirAll(temp, 0o700); err != nil {
+			return nil, fmt.Errorf("daemon: create sandbox temp dir: %w", err)
+		}
+		abs, err := filepath.Abs(temp)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid sandbox temp dir", ErrInvalidInput)
+		}
+		temp = filepath.Clean(resolveSymlinksBestEffort(abs))
+	}
+	s := &Sandbox{
+		workspace: resolvedWS,
+		homeDir:   home,
+		tempDir:   temp,
+		tempOwned: tempOwned,
+		goos:      goos,
+	}
+	p, err := newPlatformSandbox(s, look)
+	if err != nil {
+		if tempOwned {
+			_ = os.RemoveAll(temp)
+		}
+		return nil, err
+	}
+	s.platform = p
+	return s, nil
+}
+
+func (s *Sandbox) Kind() string      { return s.platform.kind() }
+func (s *Sandbox) Workspace() string { return s.workspace }
+func (s *Sandbox) TempDir() string   { return s.tempDir }
+
+func (s *Sandbox) Close() error {
+	if s == nil || s.closed {
+		return nil
+	}
+	s.closed = true
+	var err error
+	if s.platform != nil {
+		err = s.platform.close()
+	}
+	if s.tempOwned {
+		if rmErr := os.RemoveAll(s.tempDir); rmErr != nil && err == nil {
+			err = rmErr
+		}
+	}
+	return err
+}
+
+// Run executes the shell command inside the sandbox. Exit codes and timeouts
+// are normalized like run_command; a non-nil error means the command could not
+// be started or the sandbox itself failed.
+func (s *Sandbox) Run(ctx context.Context, req sandboxRunRequest) (int, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.closed || s.platform == nil {
+		return -1, false, fmt.Errorf("%w: sandbox is closed", ErrSandboxUnavailable)
+	}
+	if req.Cwd == "" {
+		req.Cwd = s.workspace
+	}
+	if req.Env == nil {
+		req.Env = os.Environ()
+	}
+	return s.platform.run(ctx, req)
+}
+
+type sensitivePath struct {
+	Path  string
+	IsDir bool
+}
+
+// sensitivePaths lists existing secrets to mask from sandboxed commands:
+// ~/.ssh, ~/.git-credentials, vault.enc, and .env/.env.*/.git-credentials files
+// inside the workspace. Symlinks/reparse points are never followed.
+func sensitivePaths(workspace, home string) ([]sensitivePath, error) {
+	seen := map[string]sensitivePath{}
+	add := func(p string, isDir bool) {
+		p = filepath.Clean(p)
+		key := p
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(p)
+		}
+		if _, ok := seen[key]; !ok {
+			seen[key] = sensitivePath{Path: p, IsDir: isDir}
+		}
+	}
+	if home != "" {
+		for _, name := range []string{".ssh"} {
+			p := filepath.Join(home, name)
+			if info, err := os.Lstat(p); err == nil && !isReparseOrSymlink(info) {
+				add(p, info.IsDir())
+			}
+		}
+		for _, name := range []string{".git-credentials", ".env", ".env.local", ".env.production", ".env.development", ".env.test", filepath.Join(".gandhi-gravity", "vault.enc")} {
+			p := filepath.Join(home, name)
+			if info, err := os.Lstat(p); err == nil && !isReparseOrSymlink(info) && !info.IsDir() {
+				add(p, false)
+			}
+		}
+	}
+	walkErr := filepath.WalkDir(workspace, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == workspace {
+			return nil
+		}
+		name := d.Name()
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		if isReparseOrSymlink(info) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if info.IsDir() {
+			if name == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if name == ".env" || strings.HasPrefix(name, ".env.") || name == ".git-credentials" {
+			add(p, false)
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return nil, fmt.Errorf("daemon: scan workspace sensitive files: %w", walkErr)
+	}
+	out := make([]sensitivePath, 0, len(seen))
+	for _, v := range seen {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// sandboxEnv returns env with temp variables pointing at the sandbox temp dir.
+func sandboxEnv(env []string, tempDir string) []string {
+	override := map[string]bool{"TEMP": true, "TMP": true, "TMPDIR": true}
+	out := make([]string, 0, len(env)+3)
+	for _, kv := range env {
+		key, _, ok := strings.Cut(kv, "=")
+		if ok && override[strings.ToUpper(key)] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "TEMP="+tempDir, "TMP="+tempDir, "TMPDIR="+tempDir)
+	return out
+}

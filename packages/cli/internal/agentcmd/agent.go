@@ -25,6 +25,7 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --input-format <fmt>            text (default).
   --print-timeout <duration>      Timeout for the whole turn (e.g. 30s, 2m; 0 = none).
   --offline                       Block non-local providers (local runtimes only).
+  --sandbox                       Confine run_command via Seatbelt / bubblewrap / AppContainer.
   --shell <shell>                 run_command shell: auto, pwsh, powershell, bash, zsh, wsl, or a path.
   --disable-slash-commands        Pass leading "/" prompts literally (slash commands are not implemented yet).
   --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
@@ -41,7 +42,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 
 	var prompt, model, conversation, outputFormat, inputFormat, shell string
 	var timeout time.Duration
-	var offline, disableSlash, skipPermissions bool
+	var offline, disableSlash, skipPermissions, sandboxEnabled bool
 	fs.StringVar(&prompt, "p", "", "")
 	fs.StringVar(&prompt, "print", "", "")
 	fs.StringVar(&prompt, "prompt", "", "")
@@ -51,6 +52,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.StringVar(&inputFormat, "input-format", "text", "")
 	fs.DurationVar(&timeout, "print-timeout", 0, "")
 	fs.BoolVar(&offline, "offline", false, "")
+	fs.BoolVar(&sandboxEnabled, "sandbox", false, "")
 	fs.StringVar(&shell, "shell", "auto", "")
 	fs.BoolVar(&disableSlash, "disable-slash-commands", false, "")
 	fs.BoolVar(&skipPermissions, "dangerously-skip-permissions", false, "")
@@ -124,9 +126,20 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	if err := v.Unlock(nil); err != nil {
 		return fail(stderr, err)
 	}
-	perms, err := daemon.NewPermissionEngine(cwd, daemon.PermissionEngineOptions{})
+	trust, err := daemon.OpenWorkspaceTrust(daemon.WorkspaceTrustOptions{})
 	if err != nil {
 		return fail(stderr, err)
+	}
+	perms, err := daemon.NewPermissionEngine(cwd, daemon.PermissionEngineOptions{Trust: trust})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	restricted, err := perms.Restricted()
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if restricted && outputFormat == "text" {
+		fmt.Fprintln(stderr, `gg: restricted mode: workspace is untrusted; workspace .agents rules are ignored (run "gg trust add" to trust)`)
 	}
 	var approver daemon.PermissionApprover
 	if skipPermissions {
@@ -134,11 +147,22 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			return true, nil
 		}
 	}
+	var sandbox *daemon.Sandbox
+	sandboxKind := ""
+	if sandboxEnabled {
+		sandbox, err = daemon.NewSandbox(daemon.SandboxOptions{Workspace: cwd})
+		if err != nil {
+			return fail(stderr, err)
+		}
+		defer sandbox.Close()
+		sandboxKind = sandbox.Kind()
+	}
 	tools, err := daemon.NewToolExecutor(daemon.ToolExecutorOptions{
 		Workspace:   cwd,
 		Permissions: perms,
 		Approver:    approver,
 		Shell:       shell,
+		Sandbox:     sandbox,
 	})
 	if err != nil {
 		return fail(stderr, err)
@@ -178,7 +202,8 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	}
 
 	if outputFormat == "json" {
-		data, err := json.MarshalIndent(res, "", "  ")
+		out := jsonOutput{TurnResult: res, RestrictedMode: restricted, Sandbox: sandboxKind}
+		data, err := json.MarshalIndent(out, "", "  ")
 		if err != nil {
 			return fail(stderr, err)
 		}
@@ -197,6 +222,12 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fmt.Fprintf(stderr, "%s | tokens in=%d out=%d cacheRead=%d cacheWrite=%d | cost=$%.6f\n",
 		badge, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheReadTokens, res.Usage.CacheWriteTokens, res.CostUSD)
 	return 0
+}
+
+type jsonOutput struct {
+	daemon.TurnResult
+	RestrictedMode bool   `json:"restrictedMode,omitempty"`
+	Sandbox        string `json:"sandbox,omitempty"`
 }
 
 func fail(stderr io.Writer, err error) int {

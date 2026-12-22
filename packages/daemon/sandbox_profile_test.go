@@ -1,0 +1,147 @@
+package daemon
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestSensitivePaths(t *testing.T) {
+	ws := t.TempDir()
+	home := t.TempDir()
+	writeWorkspaceFile(t, home, ".ssh/id_rsa", "ssh")
+	writeWorkspaceFile(t, home, ".gandhi-gravity/vault.enc", "vault")
+	writeWorkspaceFile(t, home, ".git-credentials", "creds")
+	writeWorkspaceFile(t, home, ".env", "home-env")
+	writeWorkspaceFile(t, ws, ".env", "env")
+	writeWorkspaceFile(t, ws, ".env.local", "envlocal")
+	writeWorkspaceFile(t, ws, "sub/.env.production", "envprod")
+	writeWorkspaceFile(t, ws, ".git-credentials", "wscreds")
+	writeWorkspaceFile(t, ws, ".git/.env", "ignored")
+	writeWorkspaceFile(t, ws, "keep.txt", "keep")
+	writeWorkspaceFile(t, ws, "sub/notes.md", "notes")
+
+	paths, err := sensitivePaths(ws, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(paths))
+	dirs := map[string]bool{}
+	for _, p := range paths {
+		got = append(got, p.Path)
+		dirs[p.Path] = p.IsDir
+	}
+	for _, want := range []string{
+		filepath.Join(home, ".ssh"),
+		filepath.Join(home, ".gandhi-gravity", "vault.enc"),
+		filepath.Join(home, ".git-credentials"),
+		filepath.Join(home, ".env"),
+		filepath.Join(ws, ".env"),
+		filepath.Join(ws, ".env.local"),
+		filepath.Join(ws, "sub", ".env.production"),
+		filepath.Join(ws, ".git-credentials"),
+	} {
+		if !slices.Contains(got, want) {
+			t.Errorf("sensitivePaths missing %q; got %v", want, got)
+		}
+	}
+	if !dirs[filepath.Join(home, ".ssh")] {
+		t.Error(".ssh should be marked as a directory")
+	}
+	if dirs[filepath.Join(ws, ".env")] {
+		t.Error(".env file marked as directory")
+	}
+	for _, unwanted := range []string{filepath.Join(ws, "keep.txt"), filepath.Join(ws, ".git", ".env"), filepath.Join(ws, "sub", "notes.md")} {
+		if slices.Contains(got, unwanted) {
+			t.Errorf("sensitivePaths unexpectedly included %q", unwanted)
+		}
+	}
+	// Deterministic order.
+	if !slices.IsSorted(got) {
+		t.Errorf("sensitivePaths not sorted: %v", got)
+	}
+}
+
+func TestSeatbeltProfile(t *testing.T) {
+	hidden := []sensitivePath{
+		{Path: "/Users/alice/.ssh", IsDir: true},
+		{Path: `/Users/alice/proj/.env`, IsDir: false},
+		{Path: `/Users/alice/we"ird\dir`, IsDir: false},
+	}
+	profile := seatbeltProfile(`/Users/alice/proj`, "/tmp/sb", hidden)
+	for _, want := range []string{
+		"(version 1)",
+		"(deny default)",
+		"(allow network*)",
+		`(allow file-write* (subpath "/Users/alice/proj") (subpath "/tmp/sb") (subpath "/private/tmp") (subpath "/tmp"))`,
+		`(deny file-read* file-write* (subpath "/Users/alice/.ssh"))`,
+		`(deny file-read* file-write* (literal "/Users/alice/proj/.env"))`,
+		`(deny file-read* file-write* (literal "/Users/alice/we\"ird\\dir"))`,
+	} {
+		if !strings.Contains(profile, want) {
+			t.Errorf("seatbelt profile missing %q:\n%s", want, profile)
+		}
+	}
+	// File-write allow list must not include "/" or the home dir.
+	if strings.Contains(profile, `(allow file-write* (subpath "/"))`) {
+		t.Fatalf("seatbelt profile allows writing everywhere:\n%s", profile)
+	}
+}
+
+func TestBwrapArgs(t *testing.T) {
+	hidden := []sensitivePath{
+		{Path: "/home/a/.ssh", IsDir: true},
+		{Path: "/home/a/ws/.env", IsDir: false},
+	}
+	shell := ShellSpec{Name: "sh", Path: "/bin/sh", Args: []string{"-c"}}
+	args := bwrapArgs("/home/a/ws", "/tmp/sb", "/home/a/ws/sub", shell, "cat .env", hidden)
+	joined := strings.Join(args, "\x1f")
+	checksInOrder := []string{
+		"--die-with-parent",
+		"--ro-bind\x1f/\x1f/",
+		"--tmpfs\x1f/tmp",
+		"--bind\x1f/tmp/sb\x1f/tmp/sb",
+		"--bind\x1f/home/a/ws\x1f/home/a/ws",
+		"--chdir\x1f/home/a/ws/sub",
+		"--tmpfs\x1f/home/a/.ssh",
+		"--ro-bind\x1f/dev/null\x1f/home/a/ws/.env",
+		"--\x1f/bin/sh\x1f-c\x1fcat .env",
+	}
+	last := -1
+	for _, c := range checksInOrder {
+		idx := strings.Index(joined, c)
+		if idx < 0 {
+			t.Errorf("bwrap args missing %q: %v", c, args)
+			continue
+		}
+		if idx <= last {
+			t.Errorf("bwrap arg %q out of order: %v", c, args)
+		}
+		last = idx
+	}
+}
+
+func TestSensitivePathsWalkError(t *testing.T) {
+	if _, err := sensitivePaths(filepath.Join(t.TempDir(), "missing"), ""); err == nil {
+		t.Fatal("expected walk error for missing workspace")
+	}
+}
+
+func TestSandboxEnvOverridesTemp(t *testing.T) {
+	env := []string{"PATH=/bin", "TEMP=old", "TMP=old2", "tmpdir=old3", "TEMPED=keep"}
+	out := sandboxEnv(env, "/sandbox/tmp")
+	got := strings.Join(out, "|")
+	for _, want := range []string{"PATH=/bin", "TEMP=/sandbox/tmp", "TMP=/sandbox/tmp", "TMPDIR=/sandbox/tmp", "TEMPED=keep"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("sandboxEnv missing %q: %v", want, out)
+		}
+	}
+	for _, bad := range []string{"TEMP=old", "TMP=old2", "tmpdir=old3"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("sandboxEnv kept %q: %v", bad, out)
+		}
+	}
+	_ = os.DevNull
+}

@@ -44,6 +44,10 @@ type PermissionEngineOptions struct {
 	GlobalSettingsPath  string
 	ProjectSettingsPath string
 	SharedSettingsPath  string
+	// Trust enables Workspace Trust enforcement (PRD-SEC-002). When set and
+	// the workspace is untrusted, the workspace project/shared rule files are
+	// not loaded at all. Nil preserves trusted behavior for library callers.
+	Trust *WorkspaceTrust
 }
 
 // PermissionEngine evaluates action(target) rules from admin_settings.json
@@ -56,6 +60,7 @@ type PermissionEngine struct {
 	sharedPath  string
 	projectPath string
 	globalPath  string
+	trust       *WorkspaceTrust
 }
 
 type permissionRule struct {
@@ -116,7 +121,21 @@ func NewPermissionEngine(workspaceRoot string, opts PermissionEngineOptions) (*P
 		sharedPath:  sharedPath,
 		projectPath: projectPath,
 		globalPath:  globalPath,
+		trust:       opts.Trust,
 	}, nil
+}
+
+// Restricted reports whether the workspace is in Restricted Mode (untrusted).
+// A trust configuration error is returned so callers can fail closed.
+func (e *PermissionEngine) Restricted() (bool, error) {
+	if e.trust == nil {
+		return false, nil
+	}
+	trusted, err := e.trust.IsTrusted(e.workspace)
+	if err != nil {
+		return true, err
+	}
+	return !trusted, nil
 }
 
 func defaultAdminSettingsPath() string {
@@ -164,15 +183,23 @@ func (e *PermissionEngine) Evaluate(req PermissionRequest) (Decision, error) {
 }
 
 func (e *PermissionEngine) loadRules() ([]permissionRule, error) {
-	sources := []struct {
+	restricted := false
+	if e.trust != nil {
+		trusted, err := e.trust.IsTrusted(e.workspace)
+		if err != nil {
+			return nil, fmt.Errorf("permissions: workspace trust: %w", err)
+		}
+		restricted = !trusted
+	}
+	type ruleSource struct {
 		name string
 		path string
-	}{
-		{"admin", e.adminPath},
-		{"shared", e.sharedPath},
-		{"project", e.projectPath},
-		{"global", e.globalPath},
 	}
+	sources := []ruleSource{{"admin", e.adminPath}}
+	if !restricted {
+		sources = append(sources, ruleSource{"shared", e.sharedPath}, ruleSource{"project", e.projectPath})
+	}
+	sources = append(sources, ruleSource{"global", e.globalPath})
 	var all []permissionRule
 	for _, src := range sources {
 		if strings.TrimSpace(src.path) == "" {
