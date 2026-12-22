@@ -219,6 +219,38 @@ This file records what has actually been implemented, the decisions behind it, a
 * `ModelSummarizer` usage is not recorded in the cost ledger; `state.summary` is not updated from compaction output.
 * No `/rewind` UI/CLI (`gg checkpoints`), no preview size cap, no shadow checkpoint creation for forks/worktrees yet.
 
+### FSD §7.1 tool-calling + headless `gg -p` (PRD-CAP-020 / FSD §3.1–3.2) (2026-12-23, commit `ff14703`)
+
+**Shipped:**
+* `packages/vault/chat.go`, `chat_openai.go`, `chat_anthropic.go` — tool-calling request/response mapping:
+  * `ChatMessage` gains `ToolCalls` (assistant) and `ToolCallID` (role `tool`); new `ToolDefinition` / `ToolCall` types; `ChatRequest.Tools`; `ChatResponse.ToolCalls` + `Provider`.
+  * OpenAI Chat Completions: `tools[]` (`function.parameters` raw schema), assistant `tool_calls[]` with `type:"function"` and stringified arguments, `role:"tool"` with `tool_call_id`; response `message.tool_calls[]` parsed (stringified JSON or inline object) into validated JSON-object arguments.
+  * Anthropic Messages: `tools[]` with `input_schema`, assistant `tool_use` blocks, consecutive `role:"tool"` messages merged into one `user` message of `tool_result` blocks; response `tool_use` blocks parsed into `ToolCalls`.
+* `packages/daemon/agent.go` — `Agent.RunTurn` single-turn loop: model resolution (explicit profile or `Auto`), provider call via `ChatClient`, tool-call execution through `ToolExecutor` (permissions + approval, fail-closed), transcript/ledger/checkpoint recording.
+* `packages/cli/internal/agentcmd/agent.go` + `packages/cli/cmd/gg/main.go` — headless `gg -p` (flags below).
+* Tests: `packages/vault/chat_test.go` (OpenAI/Anthropic tool-call round trips, invalid provider tool args/names, message/tool validation), `packages/daemon/agent_test.go` (plain turn, tool round trip, denied tool, tools unavailable/disabled, max iterations, auto/offline, checkpoints/history), `packages/cli/internal/agentcmd/agent_test.go` (end-to-end CLI against fake provider: tool flow, approval deny/skip, JSON output, timeout, offline, arg errors, secret leak scan).
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Tool data validation (vault boundary):** tool names `[A-Za-z0-9_.-]{1,128}`; tool call IDs non-empty ≤200 chars, no whitespace/control; arguments and tool parameter schemas must be JSON **objects** ≤1 MiB and are stored compacted; ≤64 tools, unique names; ≤64 tool calls per assistant message with unique IDs. `role:tool` messages require `toolCallId` + non-empty content; assistant messages may have empty content only when carrying tool calls. Provider responses with invalid tool name/id/arguments fail with `ErrInvalidProviderResponse`. Provider tool call IDs missing in a response are synthesized (`call_<n>`).
+* **Model resolution:** explicit `<provider>/<slug>` profile ID, or `auto` (conversation default when created). `orchestrator` returns `ErrUnsupportedModelRef`. Auto router must be enabled and pick the first configured slot in `fallbackOrder`, then `fast`, `coding`, `reasoning`, `localPrivate`; no configured slot → `ErrInvalidInput`. Profiles must have a `vaultKeyId`. Auto turns emit `Attribution = "Auto -> <profile id>"` and store conversation `model` as `"auto"`; explicit turns store the profile ID as conversation `model`.
+* **Offline mode:** requires the profile's `providerAdapter` and (when `Chat` exposes `GetKey`, i.e. `*vault.Vault`) the vault key's actual provider to be in `{ollama, lmstudio, vllm, litert-lm}`; a non-empty key `baseUrl` must be a loopback URL (`localhost` or loopback IP, http/https). Otherwise returns `ErrOfflineBlocked` before any conversation creation or network call.
+* **Request mapping from profile:** `modelSlug`, max output tokens (profile, default 4096), temperature/topP/stop sequences, thinking `effort_level` → `ReasoningEffort`, `token_budget` budget only if `< maxOutputTokens`. Built-in tool schemas (`BuiltinToolDefinitions`) are advertised only when a `ToolExecutor` is configured **and** `profile.capabilities.tools` is true. A provider returning tool calls when tools were not advertised returns `ErrToolsUnavailable` without executing them.
+* **Loop limits:** default 8 iterations, cap 32 (`0` = default; `<1` or `>32` is `ErrInvalidInput`). Exceeding returns `ErrMaxToolIterations` with partial result. Each model call records one ledger entry (`provider` = response provider fallback profile adapter, `model` = profile ID, profile pricing/reported cost) and sums `Usage`/`CostUSD` into the result; conversation cost summary is updated by the ledger.
+* **Transcript & history:** user prompt appended before the loop; interim assistant text appended only if non-empty; each tool call result appended as `role:"tool"` by `RunToolCalls`; final non-empty assistant text required (`ErrEmptyModelResponse` otherwise). Next turns replay transcript as `user`/`assistant` → same roles, `system`/`summary` → `system`; persisted `tool` entries are skipped (`shortcut:` structured tool calls are not yet persisted in the transcript). `AgentOptions.SystemPrompt` is prepended to each request but not stored in the transcript.
+* **Checkpoints:** before appending the user prompt, create a checkpoint with `MessageIndex = len(history)` and `TurnIndex = count(user entries)`; before the first mutating tool (`write_file`, `edit_file`, `run_command`) in a turn, create another with `MessageIndex` = transcript length at that point. Checkpoint errors abort the turn. All created IDs are returned in `TurnResult.Checkpoints`.
+* **`gg -p` flags:** `-p` / `--print` / `--prompt <text>` (required, non-blank); `--model <id>`; `--conversation <id>`; `--output-format text|json` (`stream-json` rejected as not implemented); `--input-format text` only; `--print-timeout <duration>` (0 = none); `--offline` (also `GG_OFFLINE=1|true|yes`); `--shell <shell>`; `--disable-slash-commands` (accepted; slash runtime not implemented so `/` prompts always pass literally — `shortcut:`); `--dangerously-skip-permissions` (approver returns true for `Ask` only; `Deny` and evaluation errors still block). Without that flag headless has no approver, so `Ask` fails closed.
+* **`gg -p` setup:** opens the unified store (`~/.gandhi-gravity/data`), `models.json` registry, encrypted vault (`Unlock(nil)`: passphrase file or OS keyring), permission engine rooted at cwd, tool executor, and checkpoint engine for cwd (requires `git` on PATH). Text mode prints only the answer text to stdout and an attribution/model + token + cost receipt to stderr; JSON mode prints `TurnResult` JSON to stdout with no stderr receipt. Invalid flags/usage exit 2; runtime failures exit 1.
+* **Title:** new conversations get an unlocked title from the first line of the prompt (control chars stripped, ≤80 runes, `"Untitled"` if blank).
+
+**Deferred / follow-ups / shortcuts:**
+* `shortcut:` slash commands are not implemented; leading `/` prompts are always passed literally (flag is accepted for forward compatibility).
+* `shortcut:` persisted tool-result transcript entries lack structured call IDs and are not replayed into later turns' model history.
+* `stream-json` / `--input-format stream-json|json`, `--json-schema`, `-c` resume, `--offline` with local `openai-compatible` base URLs, interactive approval prompts, `Orchestrator`, and multi-slot Auto routing remain deferred.
+* No context-ceiling enforcement, auto-compaction, or spend caps in `RunTurn`; no streaming responses; tool calls execute sequentially; no tool result size trimming beyond tool limits.
+* `historyMessages` may grow unbounded across turns; transcript tool results can include workspace data by design (local 0600 files).
+* Checkpoint failure on an existing conversation aborts the turn; on a new conversation an empty conversation row/dir may remain if checkpoint creation fails after creation.
+* No `gg models`, `gg cost`, or conversation management CLI yet; `--conversation` is the only way to continue a thread from the CLI.
+
 ---
 
 ## 3. Conventions for New Slices
@@ -235,5 +267,5 @@ This file records what has actually been implemented, the decisions behind it, a
 3. ~~Permission engine (`Deny > Ask > Allow`) (PRD-SEC-001)~~ — done (`2ebf10d`).
 4. ~~Built-in tool loop (`read_file`, `write_file`, `edit_file`, `run_command` through the permission engine + configurable execution shell)~~ — done (`05edf38`).
 5. ~~Shadow-tree 5-mode checkpoints (PRD-CAP-005)~~ — done (`cea9741`).
-6. CLI headless `gg -p`.
+6. ~~CLI headless `gg -p` + provider tool-calling / agent turn loop~~ — done (commit `ff14703`).
 7. UI theme tokens + CMP primitives, then desktop/web-remote.
