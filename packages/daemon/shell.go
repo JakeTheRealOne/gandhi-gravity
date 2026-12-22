@@ -44,6 +44,11 @@ func analyzeShellCommand(raw string, depth int) (shellAnalysis, error) {
 	if strings.Contains(raw, "$IFS") || strings.Contains(raw, "${IFS}") {
 		out.EnvHijack = true
 	}
+	// Escaped backticks can nest inside backtick spans (bash executes the inner command);
+	// the extractor cannot model that reliably, so require approval.
+	if strings.Contains(raw, "\\`") {
+		out.Opaque = true
+	}
 	seen := map[string]bool{}
 	add := func(seg string) {
 		seg = normalizeCommandForMatch(seg)
@@ -145,11 +150,21 @@ func scanTopLevel(input string, scan *shellScan) {
 				i = end
 				continue
 			}
+			if c == '$' {
+				scan.opaque = true
+				cur.WriteByte(c)
+				continue
+			}
 			cur.WriteByte(c)
 			continue
 		}
 		// Normal mode.
 		if c == '\\' && i+1 < len(input) {
+			if input[i+1] == '>' || input[i+1] == '<' {
+				// POSIX treats escaped redirection chars literally, but cmd.exe does not;
+				// flag conservatively so no configured shell can smuggle a redirect.
+				scan.redirect = true
+			}
 			cur.WriteByte(c)
 			i++
 			cur.WriteByte(input[i])
@@ -194,6 +209,8 @@ func scanTopLevel(input string, scan *shellScan) {
 				cur.WriteByte(c)
 				continue
 			}
+			// Any other $ expansion can change argv/tokenization after inspection.
+			scan.opaque = true
 			cur.WriteByte(c)
 		case '<':
 			if i+1 < len(input) && input[i+1] == '(' {
@@ -207,18 +224,15 @@ func scanTopLevel(input string, scan *shellScan) {
 				cur.WriteByte('<')
 				continue
 			}
-			if i+1 >= len(input) || input[i+1] != '&' {
-				// Input redirection (skip fd dup like <&0? treat redirection anyway except <&)
-				if !(i+1 < len(input) && input[i+1] == '&') {
-					scan.redirect = true
-				}
+			if !(i+1 < len(input) && input[i+1] == '&' && isFdDupAfterAmp(input, i+1)) {
+				scan.redirect = true
 			}
 			cur.WriteByte(c)
 		case '>':
 			if i+1 < len(input) && input[i+1] == '(' {
 				scan.redirect = true
 			}
-			if i+1 >= len(input) || input[i+1] != '&' {
+			if !(i+1 < len(input) && input[i+1] == '&' && isFdDupAfterAmp(input, i+1)) {
 				scan.redirect = true
 			}
 			cur.WriteByte(c)
@@ -258,6 +272,32 @@ func scanTopLevel(input string, scan *shellScan) {
 	flush()
 }
 
+// isFdDupAfterAmp reports whether >& / <& at ampIdx is a pure file-descriptor
+// duplication (e.g. 2>&1, >&-). Any other word is a file redirection (>&file).
+func isFdDupAfterAmp(input string, ampIdx int) bool {
+	j := ampIdx + 1
+	if j >= len(input) {
+		return false
+	}
+	if input[j] == '-' {
+		j++
+	} else if input[j] >= '0' && input[j] <= '9' {
+		for j < len(input) && input[j] >= '0' && input[j] <= '9' {
+			j++
+		}
+	} else {
+		return false
+	}
+	if j >= len(input) {
+		return true
+	}
+	switch input[j] {
+	case ' ', '\t', '\r', '\n', ';', '&', '|', ')', '>', '<':
+		return true
+	}
+	return false
+}
+
 // scanSegmentTokens checks one segment's words for env-hijack assignments,
 // shell wrappers with inline scripts, and eval arguments.
 func scanSegmentTokens(segment string, scan *shellScan) {
@@ -286,40 +326,117 @@ func scanSegmentTokens(segment string, scan *shellScan) {
 	args := tokens[firstCmd+1:]
 	switch cmd {
 	case "bash", "sh", "zsh", "dash", "ksh":
-		if script, ok := flagScriptArg(args, func(f string) bool {
-			if len(f) < 2 || f[0] != '-' || f[1] == '-' {
-				return false
-			}
-			// combined short flags containing c: -c, -lc, -ic, ...
-			return strings.ContainsRune(f[1:], 'c')
-		}); ok {
+		if script, ok := flagScriptArg(args, isPosixInlineFlag); ok {
 			scan.nested = append(scan.nested, script)
+		} else {
+			// Scripts invoked by file (bash script.sh) or interactive shells are not inspectable.
+			scan.opaque = true
 		}
 	case "pwsh", "powershell":
 		for _, a := range args {
 			lf := strings.ToLower(a)
-			if lf == "-e" || lf == "-ec" || lf == "-enc" || lf == "-encodedcommand" || lf == "/e" || lf == "/ec" || lf == "/enc" || lf == "/encodedcommand" {
+			if strings.HasPrefix(lf, "-e") || strings.HasPrefix(lf, "/e") {
+				// Covers -EncodedCommand prefixes (-e, -ec, -enc, -encoded, -en, ...) conservatively.
+				scan.opaque = true
+			}
+			if lf == "-file" || lf == "-f" || lf == "/file" || lf == "/f" {
 				scan.opaque = true
 			}
 		}
 		if script, ok := flagScriptArg(args, func(f string) bool {
-			lf := strings.ToLower(f)
-			return lf == "-c" || lf == "-command"
+			return isPowerShellCommandFlag(strings.ToLower(f))
 		}); ok {
 			scan.nested = append(scan.nested, script)
+		} else {
+			scan.opaque = true
 		}
 	case "cmd", "cmd.exe":
+		saw := false
+		for _, a := range args {
+			lf := strings.ToLower(a)
+			if strings.HasPrefix(lf, "/c") || strings.HasPrefix(lf, "/k") {
+				saw = true
+				if len(a) > 2 {
+					// Attached form: /c"echo x>file" or /cecho ...
+					if body := strings.TrimSpace(a[2:]); body != "" {
+						scan.nested = append(scan.nested, body)
+					}
+				}
+			}
+		}
 		if script, ok := flagScriptArg(args, func(f string) bool {
 			lf := strings.ToLower(f)
 			return lf == "/c" || lf == "/k"
 		}); ok {
 			scan.nested = append(scan.nested, script)
+			saw = true
+		}
+		if !saw {
+			scan.opaque = true
+		}
+	case "wsl", "wsl.exe":
+		scan.opaque = true
+		wslArgs := args
+		for len(wslArgs) > 0 && wslArgs[0] != "--" && strings.HasPrefix(wslArgs[0], "-") {
+			if (strings.EqualFold(wslArgs[0], "-d") || strings.EqualFold(wslArgs[0], "--distribution")) && len(wslArgs) > 1 {
+				wslArgs = wslArgs[2:]
+				continue
+			}
+			wslArgs = wslArgs[1:]
+		}
+		if len(wslArgs) > 0 && wslArgs[0] == "--" {
+			wslArgs = wslArgs[1:]
+		}
+		if len(wslArgs) > 0 {
+			innerCmd := strings.ToLower(filepathBase(wslArgs[0]))
+			innerArgs := wslArgs[1:]
+			switch innerCmd {
+			case "sh", "bash", "zsh", "dash", "ksh":
+				if script, ok := flagScriptArg(innerArgs, isPosixInlineFlag); ok {
+					scan.nested = append(scan.nested, script)
+				}
+			case "pwsh", "powershell":
+				if script, ok := flagScriptArg(innerArgs, func(f string) bool {
+					return isPowerShellCommandFlag(strings.ToLower(f))
+				}); ok {
+					scan.nested = append(scan.nested, script)
+				}
+			case "cmd", "cmd.exe":
+				if script, ok := flagScriptArg(innerArgs, func(f string) bool {
+					lf := strings.ToLower(f)
+					return lf == "/c" || lf == "/k"
+				}); ok {
+					scan.nested = append(scan.nested, script)
+				}
+			default:
+				scan.nested = append(scan.nested, strings.Join(wslArgs, " "))
+			}
 		}
 	case "eval":
 		if len(args) > 0 {
 			scan.nested = append(scan.nested, strings.Join(args, " "))
 		}
 	}
+}
+
+func isPosixInlineFlag(f string) bool {
+	if len(f) < 2 || f[0] != '-' || f[1] == '-' {
+		return false
+	}
+	// combined short flags containing c: -c, -lc, -ic, ...
+	return strings.ContainsRune(f[1:], 'c')
+}
+
+// isPowerShellCommandFlag matches any PowerShell unambiguous prefix of
+// -Command (e.g. -c, -co, -com, -comm, -command); PowerShell accepts abbreviations.
+func isPowerShellCommandFlag(lf string) bool {
+	if len(lf) >= 2 && strings.HasPrefix(lf, "-") {
+		return strings.HasPrefix("-command", lf)
+	}
+	if len(lf) >= 2 && strings.HasPrefix(lf, "/") {
+		return strings.HasPrefix("/command", lf)
+	}
+	return false
 }
 
 func flagScriptArg(args []string, isFlag func(string) bool) (string, bool) {

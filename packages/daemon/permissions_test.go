@@ -190,7 +190,7 @@ func TestPermissionCommandHardening(t *testing.T) {
 	writePermFile(t, paths.global,
 		[]string{"command(git *)", "command(ls*)", "command(echo*)", "command(rm -rf /tmp/safe)"},
 		nil,
-		[]string{"command(rm -rf *)"})
+		[]string{"command(rm -rf *)", "command(git push *)"})
 
 	// Basic and compound commands.
 	expectEffect(t, eng, "command", "git status", PermissionAllow)
@@ -222,6 +222,26 @@ func TestPermissionCommandHardening(t *testing.T) {
 		}
 	}
 
+	// Security-review regressions: nested backticks, >&word redirects, quoting/decoding.
+	nestedBacktick := "echo `echo \\`rm -rf /tmp/x\\``"
+	if d := expectEffect(t, eng, "command", nestedBacktick, PermissionAsk); !strings.Contains(d.Reason, "uninspectable") {
+		t.Fatalf("nested backtick reason = %q", d.Reason)
+	}
+	if d := expectEffect(t, eng, "command", "echo hi >& /tmp/out", PermissionAsk); !strings.Contains(d.Reason, "redirection") {
+		t.Fatalf(">&word redirect reason = %q", d.Reason)
+	}
+	expectEffect(t, eng, "command", "echo hi >&file", PermissionAsk)
+	expectEffect(t, eng, "command", `echo hi \> out.txt`, PermissionAsk)
+	expectEffect(t, eng, "command", `git "push" origin main`, PermissionDeny)
+	expectEffect(t, eng, "command", `git p\ush origin main`, PermissionDeny)
+	expectEffect(t, eng, "command", `bash "-c" "rm -rf /"`, PermissionDeny)
+	if d := expectEffect(t, eng, "command", "git $UNSET push origin main", PermissionAsk); !strings.Contains(d.Reason, "uninspectable") {
+		t.Fatalf("expansion reason = %q", d.Reason)
+	}
+	if d := expectEffect(t, eng, "command", "echo $HOME", PermissionAsk); !strings.Contains(d.Reason, "uninspectable") {
+		t.Fatalf("$HOME reason = %q", d.Reason)
+	}
+
 	// Env hijack: even universal allow cannot auto-approve sensitive env vars.
 	eng2, paths2 := newTestPermissionEngine(t, workspace)
 	writePermFile(t, paths2.global, []string{"command(*)"}, nil, nil)
@@ -237,7 +257,7 @@ func TestPermissionCommandHardening(t *testing.T) {
 	// Shell wrappers: inline scripts are extracted and must be allowed; deny
 	// rules still catch their contents.
 	eng3, paths3 := newTestPermissionEngine(t, workspace)
-	writePermFile(t, paths3.global, []string{"command(ls*)", "command(git *)", "command(bash *)", "command(pwsh *)", "command(cmd *)", "command(eval *)"}, nil, []string{"command(rm -rf *)"})
+	writePermFile(t, paths3.global, []string{"command(ls*)", "command(git *)", "command(bash *)", "command(pwsh *)", "command(cmd *)", "command(eval *)", "command(wsl *)"}, nil, []string{"command(rm -rf *)"})
 	expectEffect(t, eng3, "command", `bash -c "ls"`, PermissionAllow)
 	expectEffect(t, eng3, "command", `bash -c "whoami"`, PermissionAsk)
 	expectEffect(t, eng3, "command", `bash -c "rm -rf /"`, PermissionDeny)
@@ -251,6 +271,24 @@ func TestPermissionCommandHardening(t *testing.T) {
 	if d := expectEffect(t, eng3, "command", `pwsh -EncodedCommand ZQBjAGgAbwA=`, PermissionAsk); !strings.Contains(d.Reason, "uninspectable") {
 		t.Fatalf("encoded reason = %q", d.Reason)
 	}
+	// PowerShell accepts parameter prefixes; abbreviated flags are decoded/flagged.
+	expectEffect(t, eng3, "command", `powershell -NoProfile -Comm "rm -rf /"`, PermissionDeny)
+	if d := expectEffect(t, eng3, "command", `powershell -NoProfile -En AAAA`, PermissionAsk); !strings.Contains(d.Reason, "uninspectable") {
+		t.Fatalf("abbrev encoded reason = %q", d.Reason)
+	}
+	expectEffect(t, eng3, "command", `pwsh -Comm "git status"`, PermissionAllow)
+	// cmd attached /c body is analyzed; redirection inside triggers Ask; deny catches inner rm.
+	expectEffect(t, eng3, "command", `cmd /c"rm -rf /"`, PermissionDeny)
+	expectEffect(t, eng3, "command", `cmd /c"echo pwn>out.txt"`, PermissionAsk)
+	// Script-file and wsl wrappers are not auto-approved; deny still catches nested wsl script.
+	if d := expectEffect(t, eng3, "command", `bash script.sh`, PermissionAsk); !strings.Contains(d.Reason, "uninspectable") {
+		t.Fatalf("script file reason = %q", d.Reason)
+	}
+	if d := expectEffect(t, eng3, "command", `pwsh -File evil.ps1`, PermissionAsk); !strings.Contains(d.Reason, "uninspectable") && !strings.Contains(d.Reason, "uninspectable") {
+		t.Fatalf("pwsh file reason = %q", d.Reason)
+	}
+	expectEffect(t, eng3, "command", `wsl -- sh -c "rm -rf /"`, PermissionDeny)
+	expectEffect(t, eng3, "command", `wsl -- sh -c "git status"`, PermissionAsk)
 
 	// Redirection escalates to Ask; fd duplication (2>&1) is not a file redirect.
 	expectEffect(t, eng, "command", "echo hi > /tmp/out", PermissionAsk)
@@ -337,6 +375,14 @@ func TestPermissionURLsAndLocalhostIsolation(t *testing.T) {
 	expectEffect(t, eng, "read_url", "http://evil.com/http://localhost:3000/x", PermissionAsk)
 	expectEffect(t, eng, "read_url", "http://localhost:3000/admin/delete", PermissionDeny)
 	expectEffect(t, eng, "read_url", "https://localhost:3000/admin/delete", PermissionAllow) // deny rule is http-only
+	// Host canonicalization: trailing-dot localhost shares the localhost rule; legacy
+	// IPv4 shorthand canonicalizes to 127.0.0.1 for IP rules.
+	expectEffect(t, eng, "read_url", "http://localhost.:3000/api", PermissionAllow)
+	engIP, pathsIP := newTestPermissionEngine(t, workspace)
+	writePermFile(t, pathsIP.global, []string{"read_url(127.0.0.1:3000/*)"}, nil, nil)
+	for _, u := range []string{"http://127.0.0.1:3000/x", "http://127.1:3000/x", "http://2130706433:3000/x"} {
+		expectEffect(t, engIP, "read_url", u, PermissionAllow)
+	}
 
 	// A bare host rule without a port only grants default ports (80/443).
 	expectEffect(t, eng, "read_url", "http://localhost/api", PermissionAllow)
@@ -347,7 +393,17 @@ func TestPermissionURLsAndLocalhostIsolation(t *testing.T) {
 	expectEffect(t, eng, "execute_url", "http://api.example.com/v1/chat", PermissionAsk)
 	expectEffect(t, eng, "execute_url", "https://api.example.com/v2/chat", PermissionAsk)
 	expectEffect(t, eng, "execute_url", "https://api.example.com:444/v1/chat", PermissionAsk)
-	expectEffect(t, eng, "execute_url", "https://api.example.com/v1/../admin", PermissionAllow) // path glob matches literal path; tools normalize before use
+	// Dot segments and encoded traversal are rejected fail-closed before matching.
+	for _, bad := range []string{
+		"https://api.example.com/v1/../admin",
+		"https://api.example.com/v1/%2e%2e/admin",
+		"https://api.example.com/v1/%2fadmin",
+		"https://api.example.com/v1/./chat",
+	} {
+		if _, err := eng.Evaluate(PermissionRequest{Action: "execute_url", Target: bad}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("traversal url %q err = %v", bad, err)
+		}
+	}
 
 	// Subdomain wildcard; bare domain without subdomain does not match.
 	expectEffect(t, eng, "download_url", "https://files.cdn.example.com/a.zip", PermissionAllow)
@@ -385,9 +441,30 @@ func TestPermissionMCP(t *testing.T) {
 	expectEffect(t, eng, "mcp", "other:tool", PermissionAsk)
 }
 
+func TestPermissionFileWindowsNormalization(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 path normalization applies on Windows")
+	}
+	ws := t.TempDir()
+	eng, paths := newTestPermissionEngine(t, ws)
+	writePermFile(t, paths.global, []string{"write_file(src/**)"}, nil, []string{"write_file(src/.env)"})
+	expectEffect(t, eng, "write_file", "src/.env.", PermissionDeny)
+	for _, bad := range []string{"src/.env:stream", "src/CON", "src/nul.txt", "src/file. "} {
+		if _, err := eng.Evaluate(PermissionRequest{Action: "write_file", Target: bad}); !errors.Is(err, ErrInvalidInput) && bad != "src/file. " {
+			t.Errorf("windows alias %q err = %v", bad, err)
+		}
+	}
+}
+
 func TestWildcardAndPathGlob(t *testing.T) {
 	if !wildcardMatch("git *", "git status --short") {
 		t.Fatal("prefix star")
+	}
+	if !wildcardMatch("C:\\\\temp\\\\*", `C:\temp\x`) {
+		t.Fatal("windows backslash path pattern")
+	}
+	if !wildcardMatch(`C:\\temp\\file`, `C:\temp\file`) {
+		t.Fatal("windows backslash literal pattern")
 	}
 	if !wildcardMatch("a?c", "abc") || wildcardMatch("a?c", "ac") {
 		t.Fatal("question mark")

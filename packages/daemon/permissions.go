@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -240,6 +242,31 @@ func parsePermissionRule(raw string, effect PermissionEffect, scope string) (per
 	return permissionRule{Action: action, Target: target, Effect: effect, Scope: scope, Raw: trimmed}, nil
 }
 
+// commandMatchVariants returns the whitespace-normalized raw segment and its
+// shell-decoded token form (quotes/escapes removed) so rules match what the
+// shell will actually run.
+func commandMatchVariants(segment string) []string {
+	raw := normalizeCommandForMatch(segment)
+	out := []string{raw}
+	if tokens, err := shellTokens(segment); err == nil && len(tokens) > 0 {
+		decoded := normalizeCommandForMatch(strings.Join(tokens, " "))
+		if decoded != "" && decoded != raw {
+			out = append(out, decoded)
+		}
+	}
+	return out
+}
+
+func commandRuleMatches(pattern, segment string) bool {
+	normPattern := normalizeCommandForMatch(pattern)
+	for _, v := range commandMatchVariants(segment) {
+		if wildcardMatch(normPattern, v) {
+			return true
+		}
+	}
+	return false
+}
+
 func decisionFor(action, target string, effect PermissionEffect, rule *permissionRule) Decision {
 	d := Decision{Effect: effect, Action: action, Target: target}
 	if rule != nil {
@@ -369,11 +396,9 @@ func (e *PermissionEngine) evaluateCommand(action, target string, rules []permis
 	if err != nil {
 		return Decision{}, err
 	}
-	rawNorm := normalizeCommandForMatch(target)
-
-	// Deny any raw command or segment matching a deny rule.
+	// Deny any raw command or segment matching a deny rule (raw and shell-decoded tokens).
 	for i := range rules {
-		if rules[i].Effect == PermissionDeny && wildcardMatch(normalizeCommandForMatch(rules[i].Target), rawNorm) {
+		if rules[i].Effect == PermissionDeny && commandRuleMatches(rules[i].Target, target) {
 			r := rules[i]
 			return decisionFor(action, target, PermissionDeny, &r), nil
 		}
@@ -383,7 +408,7 @@ func (e *PermissionEngine) evaluateCommand(action, target string, rules []permis
 		if rules[i].Effect != PermissionAsk {
 			continue
 		}
-		if wildcardMatch(normalizeCommandForMatch(rules[i].Target), rawNorm) {
+		if commandRuleMatches(rules[i].Target, target) {
 			r := rules[i]
 			askRule = &r
 			break
@@ -395,7 +420,7 @@ func (e *PermissionEngine) evaluateCommand(action, target string, rules []permis
 		var segDeny, segAsk, segAllow *permissionRule
 		for i := range rules {
 			r := rules[i]
-			if !wildcardMatch(normalizeCommandForMatch(r.Target), seg) {
+			if !commandRuleMatches(r.Target, seg) {
 				continue
 			}
 			switch r.Effect {
@@ -496,7 +521,7 @@ func (e *PermissionEngine) canonicalFileTarget(target string) (string, error) {
 		return "", fmt.Errorf("%w: invalid file target", ErrInvalidInput)
 	}
 	resolved := resolveSymlinksBestEffort(abs)
-	return fileMatchPath(resolved), nil
+	return fileMatchPath(resolved)
 }
 
 func (e *PermissionEngine) canonicalFilePattern(pattern string) (string, error) {
@@ -512,15 +537,62 @@ func (e *PermissionEngine) canonicalFilePattern(pattern string) (string, error) 
 	} else {
 		joined = filepath.Join(e.workspace, filepath.FromSlash(pattern))
 	}
-	return fileMatchPath(filepath.Clean(joined)), nil
+	return fileMatchPath(filepath.Clean(joined))
 }
 
-func fileMatchPath(p string) string {
+func fileMatchPath(p string) (string, error) {
 	s := filepath.ToSlash(p)
 	if runtime.GOOS == "windows" {
 		s = strings.ToLower(s)
+		return normalizeWindowsSlashPath(s)
 	}
-	return s
+	if runtime.GOOS == "darwin" {
+		// Default APFS/HFS+ volumes are case-insensitive.
+		s = strings.ToLower(s)
+	}
+	return s, nil
+}
+
+// normalizeWindowsSlashPath folds Win32 path aliases so deny rules cannot be
+// bypassed with trailing dots/spaces, reserved device names, or ADS suffixes.
+func normalizeWindowsSlashPath(s string) (string, error) {
+	parts := strings.Split(s, "/")
+	out := make([]string, 0, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			if i == 0 {
+				out = append(out, part)
+			}
+			continue
+		}
+		if i == 0 && len(part) == 2 && part[1] == ':' && part[0] >= 'a' && part[0] <= 'z' {
+			out = append(out, part)
+			continue
+		}
+		if strings.Contains(part, ":") {
+			return "", fmt.Errorf("%w: invalid path component %q", ErrInvalidInput, part)
+		}
+		trimmed := strings.TrimRight(part, ". ")
+		if trimmed == "" || trimmed == "." || trimmed == ".." {
+			return "", fmt.Errorf("%w: invalid path component %q", ErrInvalidInput, part)
+		}
+		base := trimmed
+		if dot := strings.IndexByte(base, '.'); dot >= 0 {
+			base = base[:dot]
+		}
+		switch base {
+		case "con", "prn", "aux", "nul",
+			"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+			"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+			return "", fmt.Errorf("%w: reserved device path", ErrInvalidInput)
+		}
+		out = append(out, trimmed)
+	}
+	res := strings.Join(out, "/")
+	if res == "" {
+		return "/", nil
+	}
+	return res, nil
 }
 
 // --- URL rules -----------------------------------------------------------------
@@ -577,7 +649,7 @@ func parseURLRule(raw string) (urlRulePattern, error) {
 	if u.User != nil || u.Fragment != "" {
 		return urlRulePattern{}, fmt.Errorf("%w: url rule cannot contain credentials or fragment", ErrInvalidInput)
 	}
-	host := strings.ToLower(u.Hostname())
+	host := canonicalURLHost(u.Hostname())
 	if host == "" {
 		return urlRulePattern{}, fmt.Errorf("%w: url rule host is required", ErrInvalidInput)
 	}
@@ -588,14 +660,116 @@ func parseURLRule(raw string) (urlRulePattern, error) {
 	if !bare && port == "" {
 		port = defaultPort(scheme)
 	}
-	path := u.EscapedPath()
-	if path == "" {
-		path = "/*"
+	pathPattern := u.EscapedPath()
+	if pathPattern == "" {
+		pathPattern = "/*"
+	} else {
+		normalized, err := normalizeURLPath(pathPattern)
+		if err != nil {
+			return urlRulePattern{}, err
+		}
+		pathPattern = normalized
 	}
 	if u.RawQuery != "" {
-		path = path + "?" + u.RawQuery
+		pathPattern = pathPattern + "?" + u.RawQuery
 	}
-	return urlRulePattern{bare: bare, scheme: scheme, host: host, port: port, pathPattern: path}, nil
+	return urlRulePattern{bare: bare, scheme: scheme, host: host, port: port, pathPattern: pathPattern}, nil
+}
+
+// normalizeURLPath decodes percent escapes, rejects encoded slashes and dot
+// segments, and cleans the path so traversal cannot dodge allow/deny rules.
+func normalizeURLPath(raw string) (string, error) {
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
+		return "", fmt.Errorf("%w: ambiguous encoded slash in url path", ErrInvalidInput)
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid url path encoding", ErrInvalidInput)
+	}
+	if decoded == "" {
+		return "/", nil
+	}
+	if !strings.HasPrefix(decoded, "/") {
+		decoded = "/" + decoded
+	}
+	for _, seg := range strings.Split(decoded, "/") {
+		if seg == "." || seg == ".." || strings.ContainsRune(seg, 0) || hasControlChars(seg) {
+			return "", fmt.Errorf("%w: invalid url path segment", ErrInvalidInput)
+		}
+	}
+	cleaned := path.Clean(decoded)
+	if strings.Contains(decoded, "//") {
+		cleaned = path.Clean(decoded)
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	return cleaned, nil
+}
+
+// canonicalURLHost lowercases, strips trailing dots, and canonicalizes IP
+// literals (including legacy IPv4 shorthand such as 127.1 / 2130706433).
+func canonicalURLHost(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	h = strings.TrimRight(h, ".")
+	if h == "" {
+		return ""
+	}
+	if ip := parseLegacyIPv4(h); ip != "" {
+		return ip
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
+	}
+	return h
+}
+
+func parseLegacyIPv4(h string) string {
+	if h == "" || strings.ContainsAny(h, ":/") {
+		return ""
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return ""
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return ""
+		}
+		v, err := strconv.ParseUint(part, 0, 64)
+		if err != nil {
+			return ""
+		}
+		vals[i] = v
+	}
+	var n uint64
+	switch len(vals) {
+	case 1:
+		if vals[0] > 0xffffffff {
+			return ""
+		}
+		n = vals[0]
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return ""
+		}
+		n = vals[0]<<24 | vals[1]
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return ""
+		}
+		n = vals[0]<<24 | vals[1]<<16 | vals[2]
+	case 4:
+		for _, v := range vals {
+			if v > 0xff {
+				return ""
+			}
+		}
+		n = vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3]
+	}
+	return net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n)).String()
 }
 
 func parseURLTarget(raw string) (urlTarget, error) {
@@ -614,7 +788,7 @@ func parseURLTarget(raw string) (urlTarget, error) {
 	if u.User != nil || u.Fragment != "" {
 		return urlTarget{}, fmt.Errorf("%w: url target cannot contain credentials or fragment", ErrInvalidInput)
 	}
-	host := strings.ToLower(u.Hostname())
+	host := canonicalURLHost(u.Hostname())
 	if host == "" {
 		return urlTarget{}, fmt.Errorf("%w: url target host is required", ErrInvalidInput)
 	}
@@ -624,11 +798,15 @@ func parseURLTarget(raw string) (urlTarget, error) {
 	} else if !validPort(port) {
 		return urlTarget{}, fmt.Errorf("%w: url target port is invalid", ErrInvalidInput)
 	}
-	path := u.EscapedPath()
-	if path == "" {
-		path = "/"
+	rawPath := u.EscapedPath()
+	if rawPath == "" {
+		rawPath = "/"
 	}
-	return urlTarget{scheme: scheme, host: host, port: port, path: path, query: u.RawQuery}, nil
+	normPath, err := normalizeURLPath(rawPath)
+	if err != nil {
+		return urlTarget{}, err
+	}
+	return urlTarget{scheme: scheme, host: host, port: port, path: normPath, query: u.RawQuery}, nil
 }
 
 func (p urlRulePattern) matches(t urlTarget) bool {
@@ -666,7 +844,7 @@ func parseGlob(pattern string) []globToken {
 	for i := 0; i < len(runes); i++ {
 		switch runes[i] {
 		case '\\':
-			if i+1 < len(runes) {
+			if i+1 < len(runes) && (runes[i+1] == '*' || runes[i+1] == '?' || runes[i+1] == '\\') {
 				i++
 				tokens = append(tokens, globToken{kind: 'l', r: runes[i]})
 			} else {
