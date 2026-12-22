@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gandhi-gravity.org/schemas/v1/models.json",
+  "title": "Gandhi Gravity models.json",
+  "description": "Editable model registry and Auto router slots (PRD-MOD-001). Secrets and custom auth headers must not be stored here; reference them via vaultKeyId.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["autoRouter", "models"],
+  "properties": {
+    "autoRouter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "slots"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "slots": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fast": { "type": "string" },
+            "coding": { "type": "string" },
+            "reasoning": { "type": "string" },
+            "localPrivate": { "type": "string" }
+          }
+        },
+        "fallbackOrder": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["fast", "coding", "reasoning", "localPrivate"] }
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/modelProfile" }
+    }
+  },
+  "$defs": {
+    "modelProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "providerAdapter",
+        "vaultKeyId",
+        "modelSlug",
+        "maxHardwareContext",
+        "effectiveContextSize",
+        "maxOutputTokens",
+        "parameters",
+        "thinking",
+        "capabilities",
+        "pricingPer1MTokensUsd"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "pattern": "^[^\\s]+/[^\\s]+$" },
+        "label": { "type": "string", "minLength": 1 },
+        "providerAdapter": { "type": "string", "minLength": 1 },
+        "vaultKeyId": { "type": "string", "pattern": "^$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+        "modelSlug": { "type": "string", "minLength": 1 },
+        "maxHardwareContext": { "type": "integer", "minimum": 0 },
+        "effectiveContextSize": { "type": "integer", "minimum": 0 },
+        "maxOutputTokens": { "type": "integer", "minimum": 0 },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "temperature": { "type": ["number", "null"], "minimum": 0, "maximum": 2 },
+            "topP": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+            "topK": { "type": ["integer", "null"], "minimum": 0 },
+            "stopSequences": { "type": "array", "maxItems": 8, "items": { "type": "string", "minLength": 1 } },
+            "customHeaders": {
+              "type": "object",
+              "maxProperties": 0,
+              "description": "Must remain empty. Auth/custom headers belong to the vault key entry."
+            }
+          }
+        },
+        "thinking": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "type": "string", "enum": ["", "off", "effort_level", "token_budget"] },
+            "defaultEffort": { "type": "string", "enum": ["", "minimal", "low", "medium", "high", "xhigh", "max"] },
+            "supportedEfforts": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["minimal", "low", "medium", "high", "xhigh", "max"] }
+            },
+            "budgetTokens": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tools", "vision", "promptCaching", "structuredOutputs"],
+          "properties": {
+            "tools": { "type": "boolean" },
+            "vision": { "type": "boolean" },
+            "promptCaching": { "type": "boolean" },
+            "structuredOutputs": { "type": "boolean" }
+          }
+        },
+        "pricingPer1MTokensUsd": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["input", "output", "cacheRead", "cacheWrite"],
+          "properties": {
+            "input": { "type": "number", "minimum": 0 },
+            "output": { "type": "number", "minimum": 0 },
+            "cacheRead": { "type": "number", "minimum": 0 },
+            "cacheWrite": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

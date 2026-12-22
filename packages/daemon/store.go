@@ -54,10 +54,11 @@ type StoreOptions struct {
 }
 
 type Store struct {
-	db      *sql.DB
-	dataDir string
-	now     func() time.Time
-	transMu chan struct{} // 1-slot mutex for transcript appends
+	db       *sql.DB
+	ledgerDB *sql.DB
+	dataDir  string
+	now      func() time.Time
+	transMu  chan struct{} // 1-slot mutex for transcript appends
 }
 
 type Project struct {
@@ -152,10 +153,37 @@ func OpenStore(opts StoreOptions) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
-	dbPath := filepath.Join(dir, dbFileName)
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := openSQLite(filepath.Join(dir, dbFileName))
 	if err != nil {
 		return nil, fmt.Errorf("daemon: open store: %w", err)
+	}
+	ledgerDB, err := openSQLite(filepath.Join(dir, ledgerFileName))
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("daemon: open cost ledger: %w", err)
+	}
+	s := &Store{
+		db:       db,
+		ledgerDB: ledgerDB,
+		dataDir:  dir,
+		now:      now,
+		transMu:  make(chan struct{}, 1),
+	}
+	if err := s.migrate(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.migrateLedger(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func openSQLite(path string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	for _, pragma := range []string{
@@ -165,27 +193,21 @@ func OpenStore(opts StoreOptions) (*Store, error) {
 	} {
 		if _, err := db.Exec(pragma); err != nil {
 			db.Close()
-			return nil, fmt.Errorf("daemon: %s: %w", pragma, err)
+			return nil, fmt.Errorf("%s: %w", pragma, err)
 		}
 	}
-	s := &Store{
-		db:      db,
-		dataDir: dir,
-		now:     now,
-		transMu: make(chan struct{}, 1),
-	}
-	if err := s.migrate(); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return s, nil
+	return db, nil
 }
 
 func (s *Store) Close() error {
-	if s.db == nil {
-		return nil
+	var errs []error
+	if s.db != nil {
+		errs = append(errs, s.db.Close())
 	}
-	return s.db.Close()
+	if s.ledgerDB != nil {
+		errs = append(errs, s.ledgerDB.Close())
+	}
+	return errors.Join(errs...)
 }
 
 // DataDir returns the root directory of the unified store.

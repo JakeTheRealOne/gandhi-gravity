@@ -5,15 +5,21 @@ go 1.26.0
 require (
 	connectrpc.com/connect v1.21.1
 	github.com/gandhi-gravity/gandhi-gravity/packages/proto v0.0.0
+	github.com/gandhi-gravity/gandhi-gravity/packages/vault v0.0.0
 	modernc.org/sqlite v1.64.0
 )
 
 require (
+	al.essio.dev/pkg/shellescape v1.5.1 // indirect
+	github.com/danieljoos/wincred v1.2.2 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
+	github.com/godbus/dbus/v5 v5.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+	github.com/zalando/go-keyring v0.2.6 // indirect
+	golang.org/x/crypto v0.31.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 	modernc.org/libc v1.80.1 // indirect
@@ -22,3 +28,5 @@ require (
 )
 
 replace github.com/gandhi-gravity/gandhi-gravity/packages/proto => ../proto
+
+replace github.com/gandhi-gravity/gandhi-gravity/packages/vault => ../vault

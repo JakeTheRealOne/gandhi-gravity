@@ -28,6 +28,8 @@ const (
 	vaultFileName   = "vault.enc"
 	documentVersion = 1
 	passphraseEnv   = "GG_VAULT_PASSPHRASE_FILE"
+
+	defaultHTTPTimeout = 15 * time.Second
 )
 
 var (
@@ -166,7 +168,7 @@ func New(opts Options) (*Vault, error) {
 	if client == nil {
 		// Never follow redirects while carrying provider secrets/custom headers.
 		client = &http.Client{
-			Timeout:       15 * time.Second,
+			Timeout:       defaultHTTPTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}

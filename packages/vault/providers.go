@@ -61,6 +61,9 @@ func knownProviders() []string {
 	return names
 }
 
+// KnownProviders returns the sorted provider identifiers accepted by the vault.
+func KnownProviders() []string { return knownProviders() }
+
 func (v *Vault) testEntry(ctx context.Context, e entry) TestResult {
 	res := TestResult{KeyID: e.KeyID, Provider: e.Provider, Status: "error"}
 	spec, ok := providerSpecs[e.Provider]

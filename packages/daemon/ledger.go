@@ -1,0 +1,240 @@
+package daemon
+
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
+)
+
+const (
+	ledgerFileName = "cost_ledger.sqlite"
+	ledgerVersion  = 1
+)
+
+const (
+	costSourceEstimated = "estimated"
+	costSourceReported  = "reported"
+)
+
+type LedgerEntry struct {
+	ID               string    `json:"id"`
+	ConversationID   string    `json:"conversationId,omitempty"`
+	Provider         string    `json:"provider"`
+	Model            string    `json:"model"`
+	InputTokens      int64     `json:"inputTokens"`
+	OutputTokens     int64     `json:"outputTokens"`
+	ReasoningTokens  int64     `json:"reasoningTokens"`
+	CacheReadTokens  int64     `json:"cacheReadTokens"`
+	CacheWriteTokens int64     `json:"cacheWriteTokens"`
+	CostUSD          float64   `json:"costUsd"`
+	CostSource       string    `json:"costSource"`
+	ReportedCostUSD  *float64  `json:"reportedCostUsd,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
+}
+
+type RecordUsageInput struct {
+	ConversationID  string
+	Provider        string
+	Model           string
+	Usage           vault.Usage
+	Pricing         PricingPer1M
+	ReportedCostUSD *float64
+}
+
+// ComputeCostUSD estimates cost from normalized usage and per-1M-token pricing.
+// InputTokens is uncached input; OutputTokens includes reasoning tokens.
+func ComputeCostUSD(u vault.Usage, p PricingPer1M) float64 {
+	total := float64(u.InputTokens)*p.Input +
+		float64(u.OutputTokens)*p.Output +
+		float64(u.CacheReadTokens)*p.CacheRead +
+		float64(u.CacheWriteTokens)*p.CacheWrite
+	return total / 1_000_000
+}
+
+func (s *Store) migrateLedger() error {
+	var version int
+	if err := s.ledgerDB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("daemon: read ledger schema version: %w", err)
+	}
+	if version > ledgerVersion {
+		return fmt.Errorf("%w: ledger %d (supported: %d)", ErrUnsupportedStore, version, ledgerVersion)
+	}
+	if version == ledgerVersion {
+		return nil
+	}
+	tx, err := s.ledgerDB.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS ledger_entries (
+		id TEXT PRIMARY KEY,
+		conversation_id TEXT NOT NULL DEFAULT '',
+		provider TEXT NOT NULL,
+		model TEXT NOT NULL,
+		input_tokens INTEGER NOT NULL,
+		output_tokens INTEGER NOT NULL,
+		reasoning_tokens INTEGER NOT NULL,
+		cache_read_tokens INTEGER NOT NULL,
+		cache_write_tokens INTEGER NOT NULL,
+		cost_usd REAL NOT NULL,
+		cost_source TEXT NOT NULL,
+		reported_cost_usd REAL,
+		created_at INTEGER NOT NULL
+	)`); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("daemon: migrate ledger: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_ledger_created_at ON ledger_entries(created_at)`); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_ledger_conversation ON ledger_entries(conversation_id, created_at)`); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if _, err := s.ledgerDB.Exec(fmt.Sprintf("PRAGMA user_version = %d", ledgerVersion)); err != nil {
+		return fmt.Errorf("daemon: set ledger schema version: %w", err)
+	}
+	return nil
+}
+
+// RecordUsage records one turn's PAYG token usage and cost, then rolls the
+// totals into the owning conversation's costSummary.
+func (s *Store) RecordUsage(in RecordUsageInput) (LedgerEntry, error) {
+	convID := ""
+	if strings.TrimSpace(in.ConversationID) != "" {
+		id, err := normalizeID(in.ConversationID, "conversation")
+		if err != nil {
+			return LedgerEntry{}, err
+		}
+		exists, err := s.conversationExists(id)
+		if err != nil {
+			return LedgerEntry{}, err
+		}
+		if !exists {
+			return LedgerEntry{}, ErrNotFound
+		}
+		convID = id
+	}
+	provider := strings.ToLower(strings.TrimSpace(in.Provider))
+	if provider == "" || len(provider) > maxLabelLen || hasControlChars(provider) {
+		return LedgerEntry{}, fmt.Errorf("%w: invalid provider", ErrInvalidInput)
+	}
+	model := strings.TrimSpace(in.Model)
+	if model == "" || len(model) > maxModelLen || hasControlChars(model) || !utf8.ValidString(model) {
+		return LedgerEntry{}, fmt.Errorf("%w: invalid model", ErrInvalidInput)
+	}
+	u := in.Usage
+	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ReasoningTokens < 0 || u.CacheReadTokens < 0 || u.CacheWriteTokens < 0 {
+		return LedgerEntry{}, fmt.Errorf("%w: token counts must be non-negative", ErrInvalidInput)
+	}
+	p := in.Pricing
+	if !validFloat(p.Input) || !validFloat(p.Output) || !validFloat(p.CacheRead) || !validFloat(p.CacheWrite) ||
+		p.Input < 0 || p.Output < 0 || p.CacheRead < 0 || p.CacheWrite < 0 {
+		return LedgerEntry{}, fmt.Errorf("%w: invalid pricing", ErrInvalidInput)
+	}
+	cost := ComputeCostUSD(u, p)
+	source := costSourceEstimated
+	var reported *float64
+	if in.ReportedCostUSD != nil {
+		r := *in.ReportedCostUSD
+		if !validFloat(r) || r < 0 {
+			return LedgerEntry{}, fmt.Errorf("%w: invalid reported cost", ErrInvalidInput)
+		}
+		reported = &r
+		cost = r
+		source = costSourceReported
+	}
+	id, err := newUUID()
+	if err != nil {
+		return LedgerEntry{}, err
+	}
+	now := s.now().UTC()
+	var reportedArg any
+	if reported != nil {
+		reportedArg = *reported
+	}
+	if _, err := s.ledgerDB.Exec(
+		`INSERT INTO ledger_entries (id, conversation_id, provider, model, input_tokens, output_tokens,
+			reasoning_tokens, cache_read_tokens, cache_write_tokens, cost_usd, cost_source, reported_cost_usd, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, convID, provider, model, u.InputTokens, u.OutputTokens, u.ReasoningTokens,
+		u.CacheReadTokens, u.CacheWriteTokens, cost, source, reportedArg, now.UnixNano(),
+	); err != nil {
+		return LedgerEntry{}, fmt.Errorf("daemon: insert ledger entry: %w", err)
+	}
+	if convID != "" {
+		if _, err := s.db.Exec(
+			`UPDATE conversations SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
+				cached_tokens = cached_tokens + ?, total_usd = total_usd + ? WHERE id = ?`,
+			u.InputTokens, u.OutputTokens, u.CacheReadTokens+u.CacheWriteTokens, cost, convID,
+		); err != nil {
+			return LedgerEntry{}, fmt.Errorf("daemon: update conversation cost summary: %w", err)
+		}
+	}
+	return LedgerEntry{
+		ID:               id,
+		ConversationID:   convID,
+		Provider:         provider,
+		Model:            model,
+		InputTokens:      u.InputTokens,
+		OutputTokens:     u.OutputTokens,
+		ReasoningTokens:  u.ReasoningTokens,
+		CacheReadTokens:  u.CacheReadTokens,
+		CacheWriteTokens: u.CacheWriteTokens,
+		CostUSD:          cost,
+		CostSource:       source,
+		ReportedCostUSD:  reported,
+		CreatedAt:        now,
+	}, nil
+}
+
+// ListLedgerEntries returns ledger entries ordered oldest first; an empty
+// conversationID returns entries for all conversations.
+func (s *Store) ListLedgerEntries(conversationID string) ([]LedgerEntry, error) {
+	query := `SELECT id, conversation_id, provider, model, input_tokens, output_tokens, reasoning_tokens,
+		cache_read_tokens, cache_write_tokens, cost_usd, cost_source, reported_cost_usd, created_at
+		FROM ledger_entries`
+	args := []any{}
+	if strings.TrimSpace(conversationID) != "" {
+		id, err := normalizeID(conversationID, "conversation")
+		if err != nil {
+			return nil, err
+		}
+		query += ` WHERE conversation_id = ?`
+		args = append(args, id)
+	}
+	query += ` ORDER BY created_at ASC, id ASC`
+	rows, err := s.ledgerDB.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: list ledger entries: %w", err)
+	}
+	defer rows.Close()
+	out := make([]LedgerEntry, 0)
+	for rows.Next() {
+		var e LedgerEntry
+		var reported sql.NullFloat64
+		var created int64
+		if err := rows.Scan(
+			&e.ID, &e.ConversationID, &e.Provider, &e.Model, &e.InputTokens, &e.OutputTokens,
+			&e.ReasoningTokens, &e.CacheReadTokens, &e.CacheWriteTokens, &e.CostUSD, &e.CostSource,
+			&reported, &created,
+		); err != nil {
+			return nil, err
+		}
+		if reported.Valid {
+			r := reported.Float64
+			e.ReportedCostUSD = &r
+		}
+		e.CreatedAt = time.Unix(0, created).UTC()
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
