@@ -188,6 +188,35 @@ This file records what has actually been implemented, the decisions behind it, a
 * OS sandbox confinement (PRD-SEC-002), Workspace Trust/Restricted Mode, approval card/remote sync, background command persistence, shell resolver caching.
 * `read_file` 1 MiB single-line cap; `run_command` child-process cleanup; TOCTOU between permission canonicalization and file open/write (sandbox slice should close).
 
+### PRD-CAP-005 — Shadow-Tree 5-Mode Checkpoints & Partial Compaction (2026-12-23, commit `cea9741`)
+
+**Shipped:**
+* `packages/daemon/checkpoints.go` — `CheckpointEngine` (`CreateCheckpoint`, `GetCheckpoint`, `ListCheckpoints`, `PreviewCheckpointDiff`, `Rewind` with 5 modes, `Prune`), private git shadow operations, retention.
+* `packages/daemon/summarizer.go` — `ModelSummarizer` implementing `TurnSummarizer` from a `models.json` profile + vault key.
+* `packages/daemon/store.go` — schema v2 adds `checkpoints` table on `conversations.sqlite` (migrates old v1 DBs via `CREATE IF NOT EXISTS`).
+* `packages/daemon/transcript.go` — `SummaryRange` field + `Role: "summary"`, `ReplaceTranscript` (atomic rewrite + validation), `TruncateTranscript`.
+* Tests: `checkpoints_test.go` (isolation, lifecycle, preview/restore, all 5 modes, retention/GC, errors), `summarizer_test.go`.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Private shadow store:** `<data>/checkpoints/<project-key>/shadow.index` (exact spec path) + `shadow.git` (bare private repo) live under the store's data dir. Project key is `ProjectID` option (safe path component) or derived `workspace-<sha256(workspace)[:16]>`. All git subprocesses use explicit `--git-dir`/`--work-tree`, a sanitized environment (drops inherited `GIT_*`, disables system/global config, `GIT_TERMINAL_PROMPT=0`), and never touch the user's `.git/index`, `HEAD`, refs, stash, or reflog (tested against a real git repo).
+* **Snapshot:** clears the private index (`read-tree --empty`), enumerates current non-ignored files (`ls-files --others --exclude-standard -z`), excludes `.git`, `.git/**`, and any regular file `> 50 MiB` via a NUL pathspec file, stages everything (`git add -A --pathspec-from-file … --pathspec-file-nul`), `write-tree`, then `commit-tree` + `refs/checkpoints/<id>` so objects stay reachable. Checkpoint row records `tree_sha`, `turn_index`, `message_index`, `workspace_path`, `project_id`, `conversation_id`, `created_at`. `MessageIndex` defaults to the current transcript length when a conversation is given.
+* **Retention:** defaults `MaxCount=100`, `RetentionDays=30` per project; enforced after each `CreateCheckpoint` and by `Prune(ctx)`. Excess/aged rows are deleted, their shadow refs removed, and `git gc --prune=now --quiet` runs on the shadow repo.
+* **Preview:** builds a transient current-state tree with a temp private index and returns `diff-tree -p --no-renames` from current → checkpoint tree; no workspace or transcript mutation. Identical state returns `""`.
+* **Code restore:** snapshots current state, deletes paths present in the current tree but absent from the target tree (ignored files and excluded large files are left untouched), checks out the target tree through a temporary private index (`read-tree` + `checkout-index -a -f`), and reports changed path count. Any failure attempts a rollback to the pre-restore tree; `code_and_chat` rolls the workspace back if transcript truncation fails.
+* **Rewind modes (`RewindMode`):** `code_and_chat`, `code_only`, `chat_only`, `summarize_tail`, `summarize_prefix`. Conversation modes require a checkpoint with a conversation and validate transcript readability **before** mutating code. `chat_only` truncates transcript to `MessageIndex` (no-op when already shorter). Summary modes:
+  * `summarize_tail`: `entries[:m]` verbatim, `entries[m:]` compressed into one `role:"summary"` entry at index `m` with `SummaryRange{m, len-1}`.
+  * `summarize_prefix`: `entries[:m]` compressed into one `role:"summary"` entry at index 0 with `SummaryRange{0, m-1}`; `entries[m:]` kept verbatim and reindexed 1..N.
+  * Empty/out-of-range ranges return `ErrInvalidInput`; nil summarizer returns `ErrNoSummarizer`; summary text must be non-empty valid UTF-8 ≤ 16 MiB; transcript is replaced atomically and untouched on any failure.
+* **`ModelSummarizer`:** loads profile by `ModelID` from `ModelRegistry`, requires `VaultKeyID`, sends the transcript (`[index] role: text`) with a fixed summary system prompt via `vault.Chat` using profile `modelSlug`, max output (profile or override, default 1024), temperature/topP/stops, effort mode default effort, and Anthropic-compatible token budget (`budget < maxOutputTokens`).
+* **Transcript writes:** `ReplaceTranscript` validates sequential indices `0..len-1`, allowed roles (`user|assistant|system|tool|summary`), text bounds, summary ranges, then atomically swaps the JSONL file (0600) and bumps conversation `update_time`.
+
+**Deferred / follow-ups / shortcuts:**
+* Auto-snapshot hooks are not wired into `ToolExecutor`/an agent loop yet — callers must invoke `CreateCheckpoint` before each prompt turn and before the first file-mutating tool.
+* `DeleteConversation` does not yet remove checkpoint rows/refs/shadow objects tied to the conversation (PRD-CAP-001 cleanup); `CheckpointEngine` has no cross-project GC sweep yet.
+* Large files `> 50 MiB` are absent from shadow trees and therefore untouched by restore (by design, recorded here).
+* `ModelSummarizer` usage is not recorded in the cost ledger; `state.summary` is not updated from compaction output.
+* No `/rewind` UI/CLI (`gg checkpoints`), no preview size cap, no shadow checkpoint creation for forks/worktrees yet.
+
 ---
 
 ## 3. Conventions for New Slices
@@ -203,6 +232,6 @@ This file records what has actually been implemented, the decisions behind it, a
 2. ~~Model registry + provider normalization adapters + token/cost ledger (PRD-MOD-001, PRD-OSS-004)~~ — done (`f9a1649`).
 3. ~~Permission engine (`Deny > Ask > Allow`) (PRD-SEC-001)~~ — done (`2ebf10d`).
 4. ~~Built-in tool loop (`read_file`, `write_file`, `edit_file`, `run_command` through the permission engine + configurable execution shell)~~ — done (`05edf38`).
-5. Shadow-tree 5-mode checkpoints (PRD-CAP-005).
+5. ~~Shadow-tree 5-mode checkpoints (PRD-CAP-005)~~ — done (`cea9741`).
 6. CLI headless `gg -p`.
 7. UI theme tokens + CMP primitives, then desktop/web-remote.
