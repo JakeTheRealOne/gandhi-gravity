@@ -47,6 +47,11 @@ gandhi-gravity/
 * Treat `packages/proto/` as the **single source of truth** for `ConversationService`, `VaultService`, `models.json`, `settings.json`, `/review` finding JSON, Agent Blame records, and Remote Control E2EE messages.
 * **Do not** silently alter existing schema fields or RPC signatures. Any contract change must update `packages/proto/`, regenerate bindings, and update dependent callers + tests in the same PR.
 
+### Current Implementation Status
+* **Stack:** Go modules for `packages/daemon`, `packages/cli`, and `packages/relay`; TypeScript for UI surfaces (`packages/ui`, `desktop`, `web-remote`, `extensions`); unified via root `go.work`.
+* **Implemented so far:** `packages/proto` (`VaultService` contract + generated Go bindings), `packages/vault` (PRD-OSS-003), `packages/cli` (headless `gg vault` only — no TUI yet). Everything else in the layout is still planned.
+* **Commands, design decisions, deferred items, and the slice log live in `docs/IMPLEMENTATION.md`** — read it before starting a new slice, and update it after finishing one (see §6 Verification Gate 6).
+
 ---
 
 ## 3. Non-Negotiable Security & Cryptography Rules
@@ -111,6 +116,7 @@ gandhi-gravity/
 3. **No `.git` / Secret / Scope Leaks:** Verify no plaintext keys, no telemetry calls added, no mobile app code added, and no unintended changes outside your assigned package scope.
 4. **Code & Security Review:** Run `/review` on non-trivial diffs and `/security-review` on security-sensitive packages.
 5. **Update Docs & Schemas:** Keep CLI `--help`, JSON schemas, and `specs/` aligned with implemented behavior.
+6. **Record Implementation Notes (Required After Every Feature):** When a feature/slice is done, add an entry to `docs/IMPLEMENTATION.md`: PRD/requirement ID, commit, what shipped, key design decisions, new contracts/commands, deferred items and any `shortcut:` notes, and the verification commands actually run. Also update the §2 "Current Implementation Status" summary if package layout, stack, or build commands changed. Keep `AGENTS.md` concise — details belong in `docs/IMPLEMENTATION.md`.
 
 ### When Blocked or Ambiguous
 * Prefer asking the user over guessing on schema-breaking changes, cryptographic protocol choices, or new external dependencies.
@@ -124,3 +130,4 @@ gandhi-gravity/
 * **Functional Specification (FSD):** `specs/gandhi_gravity_fsd.md`
 * **UI Components & Menus (Google Stitch):** `specs/gandhi_gravity_stitch_ui_components.md`
 * **Design system:** `specs/gandhi_gravity_design_system.md`
+* **Implementation Notes (living slice log & decisions):** `docs/IMPLEMENTATION.md`
