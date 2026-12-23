@@ -141,3 +141,5 @@ gandhi-gravity/
 * **UI Components & Menus (Google Stitch):** `specs/gandhi_gravity_stitch_ui_components.md`
 * **Design system:** `specs/gandhi_gravity_design_system.md`
 * **Implementation Notes (living slice log & decisions):** `docs/IMPLEMENTATION.md`
+* **Development Status Matrix (Done / On it / To do per spec item):** `STATUS.md`
+* **Local Development Setup (prerequisites, build/test commands):** `README.md`

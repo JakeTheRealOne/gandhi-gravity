@@ -2,7 +2,9 @@
 
 Read this file with `AGENTS.md` and `docs/IMPLEMENTATION.md`. `AGENTS.md` holds the non-negotiable rules and invariants; `docs/IMPLEMENTATION.md` holds the detailed per-slice decisions, tests, and `shortcut:` notes. This file is the quick status map of every requirement, feature, command, flag, tool, and UI component from `specs/`.
 
-**Branch:** `dev` · **Last updated:** 2026-12-23 · **Latest commit:** `530cb61`
+**Branch:** `dev` · **Last updated:** 2026-12-23 · **Latest verified code commit:** `6b0b429`
+
+**Verification snapshot (2026-12-23):** `gofmt -l packages` clean · `go vet` clean on all modules · `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` pass · `CGO_ENABLED=1 go test -race ...` pass · `CGO_ENABLED=0` cross-builds for linux/amd64, darwin/arm64, windows/amd64 pass · `go mod verify` passes in all four modules. Sandbox live confinement is exercised on Windows AppContainer only; macOS/Linux backends are compile-checked + unit-tested (live sandbox tests skip when `sandbox-exec`/`bwrap` is unavailable).
 
 ## Status legend
 

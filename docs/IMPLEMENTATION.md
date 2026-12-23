@@ -379,6 +379,24 @@ This file records what has actually been implemented, the decisions behind it, a
 
 ---
 
+## Final Verification Snapshot & Handoff (2026-12-23)
+
+Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gcc 16.2 via w64devkit):
+
+* `gofmt -l packages` → clean.
+* `go vet ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/...` → clean.
+* `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` → all packages pass (vault, cli internal: agentcmd, checkpointscmd, conversationscmd, costcmd, modelscmd, servercmd, trustcmd, vaultcmd; daemon).
+* `CGO_ENABLED=1 go test -race -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` → all pass (no data races reported).
+* `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ...`, `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ...`, `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ...` (all four modules) → all compile. Note: set `CGO_ENABLED=0` explicitly when cross-compiling from Windows; otherwise Go may try to invoke `gcc` for `runtime/cgo`.
+* `go mod verify` inside `packages/proto`, `packages/vault`, `packages/cli`, `packages/daemon` → all modules verified.
+
+**Handoff notes for the next agent:**
+* Read `AGENTS.md` (rules) → `STATUS.md` (what is Done/On it/To do) → `docs/IMPLEMENTATION.md` §2 for the relevant slice's invariants and `shortcut:` items before editing.
+* Setup/prerequisites are documented in `README.md` and `AGENTS.md` §1. Tests are hermetic (temp HOME, fakes); no credentials/network required. `go test ./packages/...` does not work from the root — name the module paths explicitly.
+* Working tree is clean except untracked `.claude/` (local harness config, intentionally not committed).
+* Known environment limits: live OS sandbox execution was only possible on Windows AppContainer (macOS Seatbelt / Linux bubblewrap need live runtime verification on those hosts); real OS keyring integration is untested (tests use a fake keyring).
+* Next planned slices: PRD-OSS-005 spend circuit breakers, remaining CLI surfaces (`gg acp`, TUI/Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`, relay/remote-control), then TypeScript `packages/ui` (theme tokens + `CMP-01..18` / `MNU-01..27`), desktop and web-remote. See `docs/IMPLEMENTATION.md` §4 and `STATUS.md` §5.
+
 ## 3. Conventions for New Slices
 
 * One vertical slice / requirement ID per commit/PR, headlessly testable.
