@@ -808,7 +808,7 @@ This file records what has actually been implemented, the decisions behind it, a
 * LiteRT artifacts/OS RAM/VRAM probes intentionally excluded per user decision; `gg local` remains status/discover only.
 * Crash logs are local-only and contain no telemetry; secrets are pattern-redacted (sk-/Bearer).
 
-**Remaining (tracked in STATUS):** explicit proxy-env test/docs, automated Windows ConPTY test (manual checklist instead), formal `tests/e2e` CLI MVP suite + full live gate recording, UI MVP B1–B5, hosted Unix sandbox live verification.
+**Remaining (tracked in STATUS):** automated Windows ConPTY test (manual checklist instead), UI MVP B1–B5, hosted Unix sandbox live verification.
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes across CLI/daemon; Linux test binary for PTY smoke compiles; linux/amd64 + darwin/arm64 cross-builds pass.
 
@@ -862,3 +862,34 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 19. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 
 Full slice details, dependencies, and gate definitions live in `STATUS.md` §5.1–§5.5.
+
+---
+
+## Post-Slice 5 Batch — Security Fixes, CLI MVP E2E Gate & TypeScript Toolchain (2026-12-24)
+
+**Requirement refs:** PRD-SEC-001, PRD-SEC-002, FSD §1.2/§3.2/§5.2/§6.2, Stitch/design system (B1 theme tokens), AGENTS.md §6 Gate 2/4/6.
+
+**Shipped:**
+* **Security review fixes (both findings):**
+  * `/v1/turn` on `gg server` no longer accepts the client-supplied `skipPermissions` field and only permits `mode` `default` or `plan`; the server approver is driven by server settings/preset only. `gg -p --server` rejects `--dangerously-skip-permissions` and non-default/plan `--mode` before any request is sent. Regression tests in `packages/cli/internal/servercmd/turn_test.go` and `packages/cli/internal/agentcmd/agent_test.go`.
+  * Sandboxed `run_command` children now pass through an allowlist: required OS variables, the existing sandbox allowlist, and exactly four `GG_*` coordination vars (`GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID`). `GG_VAULT_PASSPHRASE_FILE` and unknown/arbitrary `GG_*` values are scrubbed. `sensitivePathsForRoots` also masks the resolved passphrase file path when it is a regular non-reparse file. Regression tests in `packages/daemon/sandbox_profile_test.go`.
+* **Slice 5G formal CLI MVP gate:** new standalone Go module `tests/e2e` (added to `go.work`) with hermetic `TestCLIMVPFlow`. The test builds `gg` to a temp dir, runs against an in-process fake OpenAI-compatible `httptest` provider (key never real; temp HOME/passphrase/git workspace), and walks: `vault add` → `models add`/`router` → headless JSON turn → trust + tool turn writing a file → `gg blame --json` provenance → `gg review --json` and `gg security-review --json` → `gg conversations list --json` → `gg cost --json` → `gg acp` initialize/session/new/prompt → `gg agentview --json` → `gg server start`/`-p --server`/`stop` → `--input-format stream-json`.
+* **Explicit proxy env test + docs:** `packages/vault/TestChatHonorsProxyEnv` runs the check in a fresh subprocess (Go caches proxy env process-wide) and asserts an `HTTP_PROXY` request reaches the proxy for the provider URL. Documented `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` behavior in README.
+* **TypeScript toolchain ready for UI:** root `package.json` with npm workspaces (`packages/ui`, planned `desktop`/`web-remote`) and `ui:test`/`ui:typecheck` scripts; `tsconfig.base.json` (strict, ES2022/Bundler); `packages/ui` package (`@gandhi-gravity/ui`, React 18 peer, TypeScript 5.6, Vitest 2.1) with `src/theme/tokens.ts` semantic `ThemeTokens`, default obsidian/cobalt palette from `specs/gandhi_gravity_design_system.md`, `relativeLuminance`/`contrastRatio`, and `src/theme/tokens.test.ts` WCAG AA checks. `.gitignore` covers `node_modules/`, `dist/`, `*.log`; `package-lock.json` committed.
+
+**Decisions:**
+* Server turn endpoint authorization stays strictly server-side; remote/CLI callers cannot escalate permissions or skip approval modes.
+* Proxy behavior relies on Go's default transport; custom injected clients still own transport policy.
+* `packages/ui` starts with tokens + tests only (B1 scaffold); no primitives yet so design-system rules remain enforceable.
+
+**Manual Windows TUI/ConPTY checklist (Automated Windows ConPTY test not run in CI):**
+1. In Windows Terminal, `gg -i` starts the styled TUI with colored header/composer and wraps at terminal width.
+2. `/model`, `/resume`, `/rewind` pickers navigate with arrows/Enter; Esc cancels; `/rewind` shows all 5 modes.
+3. An approval card accepts `y`/`n`/`A`; pressing Ctrl+C while an approval is pending exits cleanly without hanging.
+4. Agent View overlay/screen responds to F2 rename, F4 delete-confirm, Ctrl+F grouping; `/keybindings` lists actions; `--alt-screen` uses alternate screen.
+5. Resizing the window redraws without panic; `NO_COLOR=1` disables ANSI color; forced panic writes a redacted line to `~/.gandhi-gravity/cli/crash.log`.
+6. `gg agentview` Enter launches the TUI on the selected conversation; `gg agentview --plain` renders the headless table.
+
+**Verification (2026-12-24):** `gofmt -l packages tests` clean · `go vet ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/... ./tests/e2e/...` clean · `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/... ./tests/e2e/...` pass · `CGO_ENABLED=1 go test -race -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` pass · cross-builds linux/amd64, darwin/arm64, windows/amd64 for proto/vault/cli/daemon/tests-e2e pass · `npm run ui:test` 2/2 pass · `npm run ui:typecheck` pass.
+
+**Deferred / remaining:** automated Windows ConPTY test, hosted macOS/Linux live sandbox verification, UI MVP B1 primitives/themes loader and B2–B5. `shortcut:` server/model load-modify-save remains advisory-locked at save only (pre-existing).

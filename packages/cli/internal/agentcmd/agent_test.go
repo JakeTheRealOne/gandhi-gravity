@@ -1123,4 +1123,10 @@ func TestHeadlessServerAttach(t *testing.T) {
 	if code, _, _ := runHeadless(t, env.ws, "-p", "/help", "--server"); code != 2 {
 		t.Fatalf("server slash non-model exit=%d", code)
 	}
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "--server", "--dangerously-skip-permissions"); code != 2 || !strings.Contains(errOut, "cannot be combined") {
+		t.Fatalf("server skip-permissions exit=%d stderr=%q", code, errOut)
+	}
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "--server", "--mode", "accept-edits"); code != 2 || !strings.Contains(errOut, "cannot be used with --server") {
+		t.Fatalf("server accept-edits exit=%d stderr=%q", code, errOut)
+	}
 }

@@ -195,6 +195,10 @@ var sandboxEnvAllowed = map[string]bool{
 	"PROGRAMFILES(X86)": true, "PROGRAMDATA": true, "APPDATA": true, "LOCALAPPDATA": true,
 }
 
+var sandboxEnvAllowedGG = map[string]bool{
+	"GG_LS_ADDRESS": true, "GG_CSRF_TOKEN": true, "GG_CONVERSATION_ID": true, "GG_PROJECT_ID": true,
+}
+
 // sandboxChildEnv keeps only required OS/tool variables (plus injected GG_*
 // variables) so unrelated parent secrets are not exposed to sandboxed commands.
 func sandboxChildEnv(env []string) []string {
@@ -206,7 +210,7 @@ func sandboxChildEnv(env []string) []string {
 		}
 		key := kv[:idx]
 		upper := strings.ToUpper(key)
-		if sandboxEnvAllowed[upper] || strings.HasPrefix(upper, "GG_") {
+		if sandboxEnvAllowed[upper] || sandboxEnvAllowedGG[upper] {
 			out = append(out, kv)
 		}
 	}
@@ -230,6 +234,14 @@ func sensitivePathsForRoots(workspace, home string, extraRoots []string) ([]sens
 		}
 		if _, ok := seen[key]; !ok {
 			seen[key] = sensitivePath{Path: p, IsDir: isDir}
+		}
+	}
+	if passPath := strings.TrimSpace(os.Getenv("GG_VAULT_PASSPHRASE_FILE")); passPath != "" {
+		if abs, err := filepath.Abs(passPath); err == nil {
+			resolved := filepath.Clean(resolveSymlinksBestEffort(abs))
+			if info, err := os.Lstat(abs); err == nil && !isReparseOrSymlink(info) && !info.IsDir() {
+				add(resolved, false)
+			}
 		}
 	}
 	if home != "" {

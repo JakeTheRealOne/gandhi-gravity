@@ -121,6 +121,12 @@ func TestTurnEndpointAuthValidationAndExecution(t *testing.T) {
 	if code, _ := post(goodHeaders, `{"prompt":"hi","mode":"bogus"}`); code != http.StatusBadRequest {
 		t.Fatalf("bad mode code=%d", code)
 	}
+	if code, _ := post(goodHeaders, `{"prompt":"hi","mode":"accept-edits"}`); code != http.StatusBadRequest {
+		t.Fatalf("privileged mode code=%d", code)
+	}
+	if code, _ := post(goodHeaders, `{"prompt":"hi","skipPermissions":true}`); code != http.StatusBadRequest {
+		t.Fatalf("skipPermissions field should be rejected, code=%d", code)
+	}
 	if code, _ := post(goodHeaders, `{"prompt":"hi","unknown":1}`); code != http.StatusBadRequest {
 		t.Fatalf("unknown field code=%d", code)
 	}

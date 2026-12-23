@@ -179,6 +179,9 @@ func (r *turnRuntime) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		writeErr(http.StatusInternalServerError, err.Error())
 		return
 	}
+	// The HTTP request may only request the restrictive plan mode or the
+	// server's own configured mode; privilege-granting modes (accept-edits/auto)
+	// are never client-selectable over the shared CSRF token.
 	mode := strings.ToLower(strings.TrimSpace(in.Mode))
 	if mode == "" {
 		mode = strings.ToLower(strings.TrimSpace(r.settings.AgentMode))
@@ -186,10 +189,8 @@ func (r *turnRuntime) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			mode = "default"
 		}
 	}
-	switch mode {
-	case "default", "accept-edits", "auto", "plan":
-	default:
-		writeErr(http.StatusBadRequest, "invalid mode")
+	if mode != "plan" && mode != "default" {
+		writeErr(http.StatusBadRequest, "mode is not allowed on the server turn endpoint")
 		return
 	}
 	r.runMu.Lock()
@@ -211,12 +212,12 @@ func (r *turnRuntime) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	planOnly := mode == "plan"
 	var approver daemon.PermissionApprover
-	if in.SkipPermissions || preset != "request-review" || mode != "default" {
+	if preset != "request-review" || mode != "default" {
 		approver = func(_ context.Context, _ daemon.PermissionRequest, d daemon.Decision) (bool, error) {
 			if preset == "strict" {
 				return false, nil
 			}
-			if in.SkipPermissions || preset == "always-proceed" {
+			if preset == "always-proceed" {
 				return true, nil
 			}
 			if planOnly && d.Action == "read_file" {

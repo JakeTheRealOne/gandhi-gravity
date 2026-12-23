@@ -150,7 +150,8 @@ func TestSandboxEnvOverridesTemp(t *testing.T) {
 func TestSandboxChildEnvScrubsSecrets(t *testing.T) {
 	env := []string{
 		"PATH=/usr/bin", "HOME=/home/u", "SECRET_TOKEN=abc", "OPENROUTER_API_KEY=sk-x",
-		"GG_CSRF_TOKEN=tok", "GG_CONVERSATION_ID=c1", "HTTPS_PROXY=http://user:pass@proxy",
+		"GG_CSRF_TOKEN=tok", "GG_CONVERSATION_ID=c1", "GG_VAULT_PASSPHRASE_FILE=/secret/pass",
+		"GG_UNEXPECTED_SECRET=leak", "HTTPS_PROXY=http://user:pass@proxy",
 		"malformed",
 	}
 	out := sandboxChildEnv(env)
@@ -160,7 +161,7 @@ func TestSandboxChildEnvScrubsSecrets(t *testing.T) {
 			t.Fatalf("missing allowed env %q", keep)
 		}
 	}
-	for _, drop := range []string{"SECRET_TOKEN", "OPENROUTER_API_KEY", "HTTPS_PROXY", "malformed"} {
+	for _, drop := range []string{"SECRET_TOKEN", "OPENROUTER_API_KEY", "HTTPS_PROXY", "malformed", "GG_VAULT_PASSPHRASE_FILE", "GG_UNEXPECTED_SECRET"} {
 		if strings.Contains(joined, drop) {
 			t.Fatalf("sensitive env %q leaked", drop)
 		}
@@ -198,5 +199,27 @@ func TestSandboxExtraDirsProfilesAndSensitiveScan(t *testing.T) {
 	}
 	if _, err := NewSandbox(SandboxOptions{Workspace: ws, GOOS: "linux", ExtraDirs: []string{filepath.Join(extra, "missing")}}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("missing extra dir err=%v", err)
+	}
+}
+
+func TestSandboxMasksPassphraseFile(t *testing.T) {
+	dir := t.TempDir()
+	pass := filepath.Join(dir, "passphrase")
+	if err := os.WriteFile(pass, []byte("secret-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GG_VAULT_PASSPHRASE_FILE", pass)
+	hidden, err := sensitivePathsForRoots(t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, h := range hidden {
+		if h.Path == pass {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("passphrase file not in masked paths: %+v", hidden)
 	}
 }

@@ -1,0 +1,13 @@
+{
+  "name": "gandhi-gravity",
+  "private": true,
+  "workspaces": [
+    "packages/ui",
+    "packages/desktop",
+    "packages/web-remote"
+  ],
+  "scripts": {
+    "ui:test": "npm --workspace @gandhi-gravity/ui run test",
+    "ui:typecheck": "npm --workspace @gandhi-gravity/ui run typecheck"
+  }
+}

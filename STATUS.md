@@ -2,9 +2,9 @@
 
 Read this file with `AGENTS.md` and `docs/IMPLEMENTATION.md`. **`specs/` is the single source of truth** (PRD `specs/gandhi_gravity_prd.md`, FSD `specs/gandhi_gravity_fsd.md`, UI components `specs/gandhi_gravity_stitch_ui_components.md`, design system `specs/gandhi_gravity_design_system.md`). `AGENTS.md` holds the non-negotiable rules and invariants; `docs/IMPLEMENTATION.md` holds the detailed per-slice decisions, tests, and `shortcut:` notes. This file maps implementation status onto every spec requirement, feature, command, flag, tool, and UI component, and carries the next-step roadmap and MVP gates in §5.
 
-**Branch:** `dev` · **Last updated:** 2026-12-23 · **Latest verified code commit:** `6962b39`
+**Branch:** `dev` · **Last updated:** 2026-12-24 · **Latest verified code commit:** `fe1be78` + 2026-12-24 working tree batch (security fixes, 5G gate, TS scaffold)
 
-**Verification snapshot (2026-12-23, latest):** `gofmt -l packages` clean · `go vet` clean · full `go test` + `CGO_ENABLED=1 go test -race` pass across vault/cli/daemon · cross-builds linux/amd64, darwin/arm64, windows/amd64 ok · 18/18 live NeuralWatt E2E checks pass (vault test, explicit/auto turns, tools, blame, review, security-review, spend pause/resume, json-schema, stream-json/log redaction, local status, server lifecycle). Earlier baseline: `gofmt -l packages` clean · `go vet` clean on all modules · `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` pass · `CGO_ENABLED=1 go test -race ...` pass · `CGO_ENABLED=0` cross-builds for linux/amd64, darwin/arm64, windows/amd64 pass · `go mod verify` passes in all four modules. Sandbox live confinement is exercised on Windows AppContainer only; macOS/Linux backends are compile-checked + unit-tested (live sandbox tests skip when `sandbox-exec`/`bwrap` is unavailable).
+**Verification snapshot (2026-12-24, latest):** `gofmt -l packages tests` clean · `go vet` clean across proto/vault/cli/daemon/tests-e2e · full `go test` passes incl. explicit proxy env test, security regression tests, and formal `tests/e2e` CLI MVP gate · `CGO_ENABLED=1 go test -race` passes across vault/cli/daemon · cross-builds linux/amd64, darwin/arm64, windows/amd64 ok for proto/vault/cli/daemon/tests-e2e · `npm run ui:test` (2 tests) and `npm run ui:typecheck` pass · 18/18 live NeuralWatt E2E checks pass (vault test, explicit/auto turns, tools, blame, review, security-review, spend pause/resume, json-schema, stream-json/log redaction, local status, server lifecycle). Earlier baseline: `gofmt -l packages` clean · `go vet` clean on all modules · `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` pass · `CGO_ENABLED=1 go test -race ...` pass · `CGO_ENABLED=0` cross-builds for linux/amd64, darwin/arm64, windows/amd64 pass · `go mod verify` passes in all four modules. Sandbox live confinement is exercised on Windows AppContainer only; macOS/Linux backends are compile-checked + unit-tested (live sandbox tests skip when `sandbox-exec`/`bwrap` is unavailable).
 
 ## Status legend
 
@@ -16,7 +16,7 @@ Read this file with `AGENTS.md` and `docs/IMPLEMENTATION.md`. **`specs/` is the 
 
 Status rows mirror the spec tables in order. Where a spec heading and its table disagree, the table rows are tracked here verbatim (see the footnotes under §3.3, §3.4, and §3.6).
 
-Stack: Go for `packages/proto`, `packages/vault`, `packages/daemon`, `packages/cli` (and planned `packages/relay`); TypeScript planned for `packages/ui`, `desktop`, `web-remote`, `extensions`. No native mobile apps (out of scope; desktop web browsers only).
+Stack: Go for `packages/proto`, `packages/vault`, `packages/daemon`, `packages/cli` (and planned `packages/relay`); TypeScript toolchain scaffolded at the workspace root (`package.json`, `tsconfig.base.json`, npm workspaces, Vitest) with `packages/ui` theme tokens started; `packages/desktop`, `packages/web-remote`, `packages/extensions` still to do. `tests/e2e` is a standalone Go module for the CLI MVP gate. No native mobile apps (out of scope; desktop web browsers only).
 
 When finishing a slice: update this file's affected rows **and** add an entry to `docs/IMPLEMENTATION.md` (AGENTS.md §6 Gate 6).
 
@@ -31,7 +31,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `packages/daemon` | On it | Store, service, models, ledger, permissions, trust, sandbox, tools, checkpoints, agent, settings. Review engine, blame, MCP, cron sidecars, OTLP, etc. not started (see §7–§8). |
 | `packages/cli` | On it | Working: `gg -p` (with `-c`), `vault`, `trust`, `server`, `models`, `cost`/`usage`, `checkpoints`, `conversations`. Remaining subcommands listed in §3.1. |
 | `packages/relay` | To do | Stateless outbound E2EE relay daemon (`gg relay`). |
-| `packages/ui` | To do | 18 canonical Stitch primitives + theme token system. |
+| `packages/ui` | On it | TS/Vitest workspace scaffold + semantic `ThemeTokens` (`src/theme/tokens.ts`, default obsidian/cobalt palette, luminance/contrast helpers, WCAG AA tests). 18 canonical primitives, themes loader, and menus still to do. |
 | `packages/desktop` | To do | Thin desktop shell. |
 | `packages/web-remote` | To do | Bundled static Remote Control web client. |
 | `packages/extensions` | To do | VS Code / ACP IDE extension bridges. |
@@ -377,13 +377,13 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 ## 4. UI Components & Menus (`specs/gandhi_gravity_stitch_ui_components.md`)
 
-> Entire TypeScript UI layer is **To do** (no `packages/ui`, `desktop`, `web-remote` yet). Do not create one-off styles; all components must use these primitives and semantic theme tokens (`gandhi_gravity_design_system.md`).
+> TypeScript UI layer is **To do except the B1 scaffold** (`packages/ui` has tokens + test toolchain; no primitives or desktop/web clients yet). Do not create one-off styles; all components must use these primitives and semantic theme tokens (`gandhi_gravity_design_system.md`).
 
 ### 4.1 Theme Engine & Design System Tokens
 
 | Component | Status | Notes |
 | :--- | :--- | :--- |
-| Semantic token system (`background`, `foreground`, `sidebar`, `sidebarStrong`, `card`, `cardBorder`, `cardBorderStrong`, `primary`, `primaryForeground`, `codeForeground`, `bg-muted`, `link`, `success`, `warning`, `error`, `homeGlow`, `wallpapers` (`home`, `chat`, `chatColumn`)) + WCAG AA contrast | To do | No theme engine or `themes/<id>.json` loader yet. |
+| Semantic token system (`background`, `foreground`, `sidebar`, `sidebarStrong`, `card`, `cardBorder`, `cardBorderStrong`, `primary`, `primaryForeground`, `codeForeground`, `bg-muted`, `link`, `success`, `warning`, `error`, `homeGlow`, `wallpapers` (`home`, `chat`, `chatColumn`)) + WCAG AA contrast | On it | `packages/ui/src/theme/tokens.ts` defines `ThemeTokens`, dark obsidian/cobalt defaults, contrast helpers; Vitest AA checks pass. `themes/<id>.json` loader, light/high-contrast themes, wallpapers still to do. |
 | Design system styling (obsidian palette, typography, spacing, elevation, shapes, motion, voice/content) | To do | Reference spec only until UI starts. |
 
 ### 4.2 Canonical Components (`CMP-01` – `CMP-18`)
@@ -459,10 +459,13 @@ Yes, today — through the terminal, without a TUI or any UI:
 * `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing with FSD §7.5 complexity inputs, `--offline`, checkpoints, `--context-size`, `--auto-compact` (interactive Ask choices on a TTY), spend caps (`spendCaps` in settings, `--max-spend`, `GG_MAX_SPEND_USD`), `--print-timeout`, `-c`/`--conversation` resume, text/`json`/`stream-json` output (incl. `spendWarnings`), `--mode`/`--effort`/`--thinking-budget`, `--settings` override, `--json-schema`, `--agent`, `--add-dir`, `--log-file`, `--project`/`--new-project`, `--no-server`.
 * Management/workflow commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`, `gg local status|discover`, `gg blame <file> [--lines L1-L2] [--json]` (write/edit/shell turns), `gg review` / `gg security-review [path] [--branch <base>] [--model <id>] [--json]`.
 
-Not testable by a user yet: interactive TUI / slash commands, spend-cap pause banner UI, Desktop App / Remote Control Web UI, review/security-review slash/UI (CLI `gg review`/`gg security-review` work headlessly; `--fix`/`--stack` pending), Agent Blame slash/UI (CLI `gg blame` works), multi-agent, browser, voice/remote.
+Also testable today: interactive TUI (`gg -i`: slash commands, pickers, 5-mode `/rewind`, approvals, compaction asks, Agent View overlay, keybindings, drafts, safe markdown), full-screen live `gg agentview`, `gg acp` over stdio, `gg -p --server` attached to `gg server` (default/plan modes only), `--input-format json|stream-json`, `/review` and `/security-review` slash commands, and `gg blame` (write/edit/shell turns). The formal hermetic CLI MVP gate lives in `tests/e2e` (`TestCLIMVPFlow`): vault + models/router → headless JSON turn → tool turn with trust + provenance/blame → review/security-review → cost/conversations → ACP → agentview → server start/attach/stop → stream-json input.
+
+Not testable by a user yet: Desktop App / Remote Control Web UI, spend-cap pause banner UI, review/security-review UI cards, Agent Blame UI popover, multi-agent, browser, voice/remote.
 
 ### 5.2 Immediate next slice
 
+* **Latest batch (working tree, 2026-12-24):** (1) fixed both `/security-review` findings — `/v1/turn` no longer accepts client `skipPermissions` and only allows `default`/`plan` modes (CLI `--server` rejects skip/privileged modes), and sandboxed commands now receive only an allowlisted OS env + four `GG_*` coordination vars (no `GG_VAULT_PASSPHRASE_FILE` leak; passphrase file path masked by sandbox sensitive-path scan); regression tests added. (2) Formal 5G CLI MVP gate: `tests/e2e` module + hermetic `TestCLIMVPFlow`, explicit proxy-env subprocess test (`TestChatHonorsProxyEnv`), manual Windows ConPTY/TUI checklist in `docs/IMPLEMENTATION.md`. (3) TypeScript toolchain ready for UI: root npm workspaces + `tsconfig.base.json`, `packages/ui` React 18/TS 5.6/Vitest + `ThemeTokens`/contrast tests. **Still open:** automated Windows ConPTY test, hosted Unix live sandbox verification, UI MVP B1–B5.
 **A1** (`2888477`), **A2** (`ef09f97`), **A3** (`e043bc2`, `ab97962`), **A4** (`10a0ba2`, `367fd44`, `b9bc442`) and **A5** committed (`33b41f5`, `1c42abd`) and **A6 (backend complete, committed):** review/security-review engine + finding schema + `gg review` / `gg security-review` headless commands done. **Next / still skipped**:
 * A6 backend done (committed `8fb3434`, `6962b39`) incl. `--fix` and `--stack`; remaining: PR# target, slash `/review` & `/security-review` (A7), UI report cards/gutter annotations, review cost ledger; A5 non-backend `/blame` slash + `MNU-27` + review-pane auto notes.
 * **Slice 1 done (working tree):** daemon `/v1/turn` endpoint on `gg server` (workspace-bound, serialized, CSRF/content-type/body checks, settings-driven approver/sandbox/provenance), `gg -p --server` attach (text/json/stream-json, timeout/cancel), sandbox API isolation (server env omitted + `server.json` masked). Live NeuralWatt `server start → -p --server → agentview → stop` verified.

@@ -258,7 +258,8 @@ Useful flags for `gg -p` / `gg -i`: `--model`, `--mode`, `--effort`, `--thinking
 - **Accountless & zero telemetry:** no login, no quotas, no outbound telemetry. `--offline` (or `GG_OFFLINE=1`) blocks non-local providers.
 - **Secrets stay local:** vault keys never appear in `settings.json`, `models.json`, transcripts, logs, or Git Notes. `gg vault` prints only masked values.
 - **Permissions:** `Deny > Ask > Allow` precedence across admin/global/project/shared rule files; edits to rule files apply immediately. Default is `Ask`. Untrusted workspaces open in Restricted Mode and ignore workspace `.agents` rules/agent personas until `gg trust add`.
-- **Sandbox:** optional OS-level confinement for `run_command` (`--sandbox` or `"enableTerminalSandbox": true`). It masks `~/.ssh`, `.env*`, `.git-credentials`, and `vault.enc`; sandboxed commands receive only a minimal environment plus injected `GG_*` coordination variables.
+- **Sandbox:** optional OS-level confinement for `run_command` (`--sandbox` or `"enableTerminalSandbox": true`). It masks `~/.ssh`, `.env*`, `.git-credentials`, and `vault.enc`; sandboxed commands receive only a minimal OS environment plus the four injected `GG_*` coordination variables (`GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID`).
+- **Network & proxies:** outbound provider calls honor `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` through Go's default HTTP transport (verified by `packages/vault/TestChatHonorsProxyEnv`). `--offline` still blocks non-local providers.
 - **Settings file:** `~/.gandhi-gravity/cli/settings.json` (sparse JSON; unknown keys ignored). Common keys: `spendCaps`, `agentMode`, `toolPermission`, `shell`, `offlineMode`, `allowNonWorkspaceAccess`, `altScreenMode`, `checkpoints`, `agentBlame`, `contextCeiling`, `compactionMode`, `compactionThresholdPct`, `compactionModel`, `permissions`. A corrupt settings file is backed up as `settings.json.corrupted.<timestamp>` on next write.
 - **Data layout:** everything lives under `~/.gandhi-gravity/` — `vault.enc`, `data/conversations.sqlite`, `data/cost_ledger.sqlite`, `data/checkpoints/<project>/`, `data/blame/provenance.sqlite`, `config/models.json`, `config/AGENTS.md`/`GANDHI.md`, `config/agents/<name>.md`, `cli/settings.json`, `cli/keybindings.json`, `cli/drafts/`.
 - For headless vault unlocking set `GG_VAULT_PASSPHRASE_FILE` to a `0600` file containing your passphrase; otherwise the OS keyring is used.
@@ -267,10 +268,10 @@ Useful flags for `gg -p` / `gg -i`: `--model`, `--mode`, `--effort`, `--thinking
 
 ## Known Gaps (short list)
 
-- Desktop/Web UI (`packages/ui`, `packages/desktop`, `packages/web-remote`) not built yet.
-- `--server` daemon attachment, OS sandbox 403 marker, `gg local pull`/`serve` + RAM/VRAM fit badges not implemented.
+- Desktop/Web UI not built yet: `packages/ui` has the TypeScript/Vitest toolchain and semantic theme tokens (`src/theme/tokens.ts`, WCAG AA tests) only; `CMP-01..18`, `MNU-01..27`, `packages/desktop`, and `packages/web-remote` are next (UI MVP B1–B5).
+- OS sandbox 403 marker and `gg local pull`/`serve` + RAM/VRAM fit badges not implemented (LiteRT/VRAM probes intentionally excluded).
 - Multi-agent commands (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), built-in browser, voice, MCP/plugins/marketplaces, automations, generative UI, remote control relay/SSH/WSL, Standalone IDE, Python SDK are post-MVP.
-- TUI renders plain text (no markdown styling/rendering yet); full-screen pickers/`/resume` shortcuts and standalone live `gg agentview` attachment remain future work.
+- Some TUI interactions are covered by Unix PTY tests; Windows terminal behavior uses a manual checklist (see `docs/IMPLEMENTATION.md`). macOS Seatbelt / Linux bubblewrap live confinement is verified on hosted CI when available.
 - Thick edge-case coverage lives in `STATUS.md` and `docs/IMPLEMENTATION.md`.
 
 ---
@@ -284,10 +285,18 @@ The repository root is a Go workspace (`go.work`), not a module, so always addre
 ```sh
 go build ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/...
 go vet   ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/...
-gofmt -l packages                       # must print nothing
+gofmt -l packages tests                 # must print nothing
 
 # Hermetic tests: temp HOME, fake providers, fake keyring; no network or real keys needed
-go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...
+go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/... ./tests/e2e/...
+
+# Formal CLI MVP integration gate (builds gg to a temp dir, fake provider)
+(cd tests/e2e && go test -count=1 -v)
+
+# UI toolchain (Node 20+ / npm; workspace root)
+npm install
+npm run ui:test
+npm run ui:typecheck
 
 # Race tests (needs a C compiler on PATH)
 CGO_ENABLED=1 go test -race ./packages/vault/... ./packages/cli/... ./packages/daemon/...

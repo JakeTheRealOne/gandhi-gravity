@@ -240,6 +240,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "gg: --server cannot be combined with -i/--prompt-interactive yet")
 		return 2
 	}
+	if serverFlag && skipPermissions {
+		fmt.Fprintln(stderr, "gg: --dangerously-skip-permissions cannot be combined with --server")
+		return 2
+	}
 	if strings.TrimSpace(agentName) != "" && !validAgentName(agentName) {
 		fmt.Fprintf(stderr, "gg: invalid --agent name %q (use letters, digits, hyphens, underscores)\n", agentName)
 		return 2
@@ -371,6 +375,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		return fail(stderr, err)
 	}
 	if serverFlag {
+		if mode != "default" && mode != "plan" {
+			fmt.Fprintf(stderr, "gg: --mode %s cannot be used with --server (only default and plan are allowed)\n", mode)
+			return 2
+		}
 		if !disableSlash {
 			if cmdName, cmdArgs, ok := slashcmd.Parse(prompt); ok {
 				switch {
@@ -393,7 +401,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		res, err := callServerTurn(cwd, serverTurnPayload{
 			Workspace: cwd, ConversationID: conversation, ProjectID: boundProjectID,
 			Prompt: prompt, Model: model, Mode: mode, Offline: offline,
-			Sandbox: sandboxEnabled, SkipPermissions: skipPermissions,
+			Sandbox: sandboxEnabled,
 		}, timeout)
 		if err != nil {
 			return fail(stderr, err)
@@ -1061,15 +1069,14 @@ func appendRunLog(logFile, cwd string, res *daemon.TurnResult, runErr error) err
 }
 
 type serverTurnPayload struct {
-	Workspace       string `json:"workspace,omitempty"`
-	ConversationID  string `json:"conversationId,omitempty"`
-	ProjectID       string `json:"projectId,omitempty"`
-	Prompt          string `json:"prompt"`
-	Model           string `json:"model,omitempty"`
-	Mode            string `json:"mode,omitempty"`
-	Offline         bool   `json:"offline,omitempty"`
-	Sandbox         bool   `json:"sandbox,omitempty"`
-	SkipPermissions bool   `json:"skipPermissions,omitempty"`
+	Workspace      string `json:"workspace,omitempty"`
+	ConversationID string `json:"conversationId,omitempty"`
+	ProjectID      string `json:"projectId,omitempty"`
+	Prompt         string `json:"prompt"`
+	Model          string `json:"model,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	Offline        bool   `json:"offline,omitempty"`
+	Sandbox        bool   `json:"sandbox,omitempty"`
 }
 
 func callServerTurn(cwd string, payload serverTurnPayload, timeout time.Duration) (daemon.TurnResult, error) {

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -606,5 +608,67 @@ func TestChatRetriesTransientStatuses(t *testing.T) {
 	key2, _ := v.AddKey(AddKeyInput{Provider: "openai", Secret: "sk-retry-secret-123456", BaseURL: bad.URL})
 	if _, err := v.Chat(context.Background(), key2.KeyID, ChatRequest{Model: "m", Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxOutputTokens: 8}); err == nil || badHits != 3 {
 		t.Fatalf("exhausted err=%v hits=%d", err, badHits)
+	}
+}
+
+func TestChatHonorsProxyEnv(t *testing.T) {
+	if os.Getenv("GG_PROXY_TEST_CHILD") == "1" {
+		v, err := New(Options{
+			Dir:            os.Getenv("GG_PROXY_TEST_DIR"),
+			Keyring:        newFakeKeyring(),
+			PassphraseFile: os.Getenv("GG_PROXY_TEST_PASS"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Unlock(nil); err != nil {
+			t.Fatal(err)
+		}
+		key, err := v.AddKey(AddKeyInput{Provider: "openai-compatible", Secret: "sk-proxy-test", BaseURL: "http://provider.invalid/v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := v.Chat(context.Background(), key.KeyID, ChatRequest{
+			Model:    "proxy-model",
+			Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("chat through proxy: %v", err)
+		}
+		if resp.Text != "via proxy" {
+			t.Fatalf("text = %q", resp.Text)
+		}
+		return
+	}
+	// Proxy env is cached process-wide by net/http, so exercise a fresh process.
+	var proxyHits int
+	var gotURL string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits++
+		gotURL = r.URL.String()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"via proxy"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer proxy.Close()
+	dir := t.TempDir()
+	pass := dir + string(os.PathSeparator) + "pass"
+	if err := os.WriteFile(pass, []byte(testPassphrase+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestChatHonorsProxyEnv$")
+	cmd.Env = append(os.Environ(),
+		"GG_PROXY_TEST_CHILD=1",
+		"GG_PROXY_TEST_DIR="+dir,
+		"GG_PROXY_TEST_PASS="+pass,
+		"HTTP_PROXY="+proxy.URL,
+		"http_proxy="+proxy.URL,
+		"NO_PROXY=",
+		"no_proxy=",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+	if proxyHits != 1 || !strings.Contains(gotURL, "provider.invalid") {
+		t.Fatalf("hits=%d url=%q", proxyHits, gotURL)
 	}
 }
