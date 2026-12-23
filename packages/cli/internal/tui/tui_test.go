@@ -2,11 +2,14 @@ package tui
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 )
@@ -32,9 +35,10 @@ func apply(m Model, msg tea.Msg) (Model, tea.Cmd) {
 func newTestModel(t *testing.T, run func(context.Context, daemon.TurnInput) (daemon.TurnResult, error)) Model {
 	t.Helper()
 	return NewModel(Options{
-		Cwd:     t.TempDir(),
-		RunTurn: run,
-		Control: NewControl("default"),
+		Cwd:       t.TempDir(),
+		RunTurn:   run,
+		Control:   NewControl("default"),
+		DraftsDir: t.TempDir(),
 	})
 }
 
@@ -328,5 +332,177 @@ func TestTUIPickersAndRewind(t *testing.T) {
 	m, _ = pressKey(m, tea.KeyEsc)
 	if m.pickerKind != "" {
 		t.Fatalf("esc picker=%q", m.pickerKind)
+	}
+}
+
+func TestTUIKeybindingsAndOneShotModel(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	kbDir := filepath.Join(home, ".gandhi-gravity", "cli")
+	if err := os.MkdirAll(kbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbDir, "keybindings.json"), []byte(`{"bindings":{"cli.exit":"ctrl+q","trajectory":"ctrl+t"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, _ := daemon.OpenModelRegistry(daemon.ModelRegistryOptions{})
+	if _, err := reg.Upsert(daemon.ModelProfile{ID: "openai/a", Label: "A", ProviderAdapter: "openai", VaultKeyID: "11111111-1111-4111-8111-111111111111", ModelSlug: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Upsert(daemon.ModelProfile{ID: "openai/b", Label: "B", ProviderAdapter: "openai", VaultKeyID: "11111111-1111-4111-8111-111111111111", ModelSlug: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	var gotModel string
+	m := NewModel(Options{
+		Cwd: t.TempDir(), Registry: reg, Control: NewControl("default"),
+		RunTurn: func(_ context.Context, in daemon.TurnInput) (daemon.TurnResult, error) {
+			gotModel = in.Model
+			return daemon.TurnResult{ConversationID: "c1", Text: "ok"}, nil
+		},
+	})
+	if m.keyExit != "ctrl+q" || m.keyTraj != "ctrl+t" || m.keyEnter != "enter" {
+		t.Fatalf("keys exit=%q traj=%q enter=%q", m.keyExit, m.keyTraj, m.keyEnter)
+	}
+	// Ctrl+T (custom trajectory binding) toggles trajectory.
+	m, _ = apply(m, tea.KeyMsg{Type: tea.KeyCtrlT})
+	if m.trajectory {
+		t.Fatal("custom trajectory binding did not toggle")
+	}
+	// /model <id> <prompt> runs one turn on override without changing default model.
+	m = typeText(m, "/model openai/b do something")
+	m, cmd := pressKey(m, tea.KeyEnter)
+	if cmd == nil || m.model == "openai/b" {
+		t.Fatalf("one-shot setup cmd=%v model=%q", cmd != nil, m.model)
+	}
+	if gotModel != "" {
+		t.Fatalf("turn started before cmd; gotModel=%q", gotModel)
+	}
+	m, _ = apply(m, cmd())
+	if gotModel != "openai/b" {
+		t.Fatalf("override model = %q", gotModel)
+	}
+	// Ctrl+Q exits when input empty.
+	m.input = ""
+	m, cmd = apply(m, tea.KeyMsg{Type: tea.KeyCtrlQ})
+	if cmd == nil || !m.quitting {
+		t.Fatal("custom exit binding should quit")
+	}
+	// NO_COLOR disables ANSI styling.
+	m.opts.NoColor = true
+	m.color = false
+	if strings.Contains(m.View(), "\x1b[") {
+		t.Fatal("NO_COLOR view contains ANSI codes")
+	}
+}
+
+func TestTUISanitizerColorLevelsAndShutdown(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	get := func(vals map[string]string) func(string) string { return func(k string) string { return vals[k] } }
+	if detectColorLevel(get(map[string]string{"NO_COLOR": "1"})) != 0 {
+		t.Fatal("NO_COLOR")
+	}
+	if detectColorLevel(get(map[string]string{"TERM": "dumb"})) != 0 {
+		t.Fatal("dumb")
+	}
+	if detectColorLevel(get(map[string]string{"COLORTERM": "truecolor"})) != 3 {
+		t.Fatal("truecolor")
+	}
+	if detectColorLevel(get(map[string]string{"TERM": "xterm-256color"})) != 2 {
+		t.Fatal("256")
+	}
+	// Escapes/control chars from untrusted output are stripped in plain mode.
+	m := NewModel(Options{Cwd: t.TempDir(), Control: NewControl("default"), NoColor: true, DraftsDir: t.TempDir()})
+	m, _ = apply(m, EventMsg{Event: daemon.TurnEvent{Type: daemon.EventToolCall, ToolName: "read\x1b[31m", ToolArguments: []byte(`{"x":"\x1b]0;pwn\x07"}`)}})
+	view := m.View()
+	if strings.Contains(view, "\x1b") || strings.Contains(view, "\x07") {
+		t.Fatalf("control chars leaked into view: %q", view)
+	}
+	// Width truncation keeps lines within the terminal width (CJK aware).
+	m.width = 24
+	next, _ := apply(m, EventMsg{Event: daemon.TurnEvent{Type: daemon.EventToolResult, ToolName: "run_command", ToolOutput: strings.Repeat("漢字", 30)}})
+	m = next
+	for _, line := range strings.Split(m.View(), "\n") {
+		if runewidth.StringWidth(line) > 24 {
+			t.Fatalf("line exceeds width 24: %q (%d)", line, runewidth.StringWidth(line))
+		}
+	}
+	// Line buffer is capped.
+	for i := 0; i < maxTUILines+50; i++ {
+		m.lines = append(m.lines, "line")
+	}
+	m, _ = apply(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	if len(m.lines) > maxTUILines {
+		t.Fatalf("lines not capped: %d", len(m.lines))
+	}
+	// Quitting resolves pending approvals/asks so the agent goroutine unblocks.
+	ctrl := NewControl("default")
+	inbox := make(chan tea.Msg, 2)
+	ctrl.SetEmitter(func(msg tea.Msg) { inbox <- msg })
+	qm := NewModel(Options{Cwd: t.TempDir(), Control: ctrl})
+	appr := make(chan bool, 1)
+	go func() {
+		ok, _ := ctrl.Approver(context.Background(), daemon.PermissionRequest{Action: "write_file", Target: "x"}, daemon.Decision{})
+		appr <- ok
+	}()
+	qm, _ = apply(qm, <-inbox)
+	qm, cmd := pressKey(qm, tea.KeyCtrlD)
+	if cmd == nil || !qm.quitting {
+		t.Fatal("expected quit")
+	}
+	if ok := <-appr; ok {
+		t.Fatal("pending approval should resolve false on quit")
+	}
+	askCh := make(chan daemon.CompactionDecision, 1)
+	go func() {
+		d, _ := ctrl.CompactionAsker(context.Background(), daemon.CompactionAskInfo{EntryCount: 2})
+		askCh <- d
+	}()
+	qm = NewModel(Options{Cwd: t.TempDir(), Control: ctrl})
+	qm, _ = apply(qm, <-inbox)
+	qm, _ = pressKey(qm, tea.KeyCtrlD)
+	if d := <-askCh; d.Action != daemon.CompactionActionContinue {
+		t.Fatalf("pending ask decision = %+v", d)
+	}
+}
+
+func FuzzSanitizeTerminal(f *testing.F) {
+	f.Add("hello\x1b[31mworld\x07")
+	f.Add("multi\nline\ttab")
+	f.Add("日本語 \x9b31m")
+	f.Fuzz(func(t *testing.T, s string) {
+		out := sanitizeTerminal(s)
+		for _, r := range out {
+			if r == 0x1b || (r < 0x20 && r != '\n') || (r >= 0x80 && r <= 0x9f) || r == 0x7f {
+				t.Fatalf("unsafe rune %U in %q", r, out)
+			}
+		}
+	})
+}
+
+func TestTUIDraftPersistence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	m := NewModel(Options{Cwd: t.TempDir(), Control: NewControl("default"), ConversationID: "conv-draft", NoColor: true})
+	m = typeText(m, "unsent draft")
+	path := filepath.Join(home, ".gandhi-gravity", "cli", "drafts", "conv-draft.txt")
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "unsent draft" {
+		t.Fatalf("draft file = %q err=%v", raw, err)
+	}
+	m2 := NewModel(Options{Cwd: t.TempDir(), Control: NewControl("default"), ConversationID: "conv-draft", NoColor: true})
+	if m2.input != "unsent draft" {
+		t.Fatalf("restored draft = %q", m2.input)
+	}
+	// Submitting clears the saved draft.
+	m2, cmd := pressKey(m2, tea.KeyEnter)
+	if cmd == nil {
+		t.Fatal("expected turn cmd")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("draft not cleared after submit")
 	}
 }

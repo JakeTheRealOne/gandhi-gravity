@@ -167,6 +167,32 @@ type sensitivePath struct {
 	IsDir bool
 }
 
+var sandboxEnvAllowed = map[string]bool{
+	"PATH": true, "PATHEXT": true, "HOME": true, "USERPROFILE": true, "USER": true, "USERNAME": true,
+	"LOGNAME": true, "TEMP": true, "TMP": true, "TMPDIR": true, "SYSTEMROOT": true, "WINDIR": true,
+	"COMSPEC": true, "LANG": true, "LC_ALL": true, "TERM": true, "SHELL": true,
+	"XDG_RUNTIME_DIR": true, "GIT_CONFIG_NOSYSTEM": true, "SYSTEMDRIVE": true, "PROGRAMFILES": true,
+	"PROGRAMFILES(X86)": true, "PROGRAMDATA": true, "APPDATA": true, "LOCALAPPDATA": true,
+}
+
+// sandboxChildEnv keeps only required OS/tool variables (plus injected GG_*
+// variables) so unrelated parent secrets are not exposed to sandboxed commands.
+func sandboxChildEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := kv[:idx]
+		upper := strings.ToUpper(key)
+		if sandboxEnvAllowed[upper] || strings.HasPrefix(upper, "GG_") {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 // sensitivePaths lists existing secrets to mask from sandboxed commands:
 // ~/.ssh, ~/.git-credentials, vault.enc, and .env/.env.*/.git-credentials files
 // inside the workspace. Symlinks/reparse points are never followed.

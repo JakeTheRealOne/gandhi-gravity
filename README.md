@@ -1,80 +1,307 @@
-<h1 align='center'>
-Gandhi Gravity
-</h1>
+# Gandhi Gravity
 
-Build, verify and research with any AI agents.
+**Build, verify and research with any AI agents — locally, with your own keys, without accounts or quotas.**
 
-## Description
+Gandhi Gravity is a local-first, open-source (Apache-2.0) agentic workspace. Store your own provider keys in an encrypted local vault (or use local models offline), run agent turns that can read/edit files and run commands under a permission engine and OS sandbox, checkpoint every turn, inspect AI-authored code provenance, and review/security-review diffs — all from your terminal.
 
-- The design system of the app is declared in `specs/gandhi_gravity_design_system.md`
-- The Functional Specification Document is specified in `specs/gandhi_gravity_fsd.md`
-- The Product Requirements Document is specified in `specs/gandhi_gravity_prd.md`
-- The menus, layouts and components are specified in `specs/gandhi_gravity_stitch_ui_components.md`
-- Implementation notes and slice history live in `docs/IMPLEMENTATION.md`
-- Current development status per spec item lives in `STATUS.md`
+> **Current status:** the Go CLI is the working surface today: an interactive Bubble Tea TUI (`gg -i`), a headless mode (`gg -p`) for scripting/CI, an ACP stdio server for editors (`gg acp`), and management commands. The TypeScript Desktop/Web UI is still planned. See [`STATUS.md`](STATUS.md) for the per-requirement map.
 
-## Development Setup
+---
 
-### Prerequisites
+## Quick Start
 
-| Tool | Required? | Why / How |
+### 1. Prerequisites
+
+| Tool | Required? | Notes |
 | :--- | :--- | :--- |
-| **Go 1.26 or newer** (tested with Go 1.27.5) | Required | All current code is Go (`go.work` declares `go 1.26.0`). Install from <https://go.dev/dl/> or your package manager and make sure `go version` works in your shell. |
-| **Git** | Required | The checkpoint engine shells out to `git` (private shadow repository), so `gg -p`, `gg checkpoints`, and the checkpoint tests need `git` on `PATH`. Verify with `git --version`. |
-| **Network access on first run** (or pre-populated `GOMODCACHE`) | Required once | Go downloads module dependencies listed in each package's `go.sum` from `GOPROXY`. |
-| **C compiler** (`gcc`, or `clang` from Xcode CLT on macOS) | Optional | Only for `-race` tests (`CGO_ENABLED=1`). Normal build/test does not need cgo. |
-| **`buf` CLI** + `protoc-gen-go` + `protoc-gen-connect-go` | Optional | Only if you edit `.proto` files. Generated Go/Connect bindings under `packages/proto/gen/` are committed, so regenerating is not needed to build or test. |
-| **OS sandbox backend** | Optional | Live sandbox tests skip when unavailable. Windows needs Windows 11 24H2 (build 26100+) for AppContainer; macOS uses built-in `sandbox-exec`; Linux needs `bwrap` (bubblewrap, e.g. `apt install bubblewrap`). |
-| **Node.js / TypeScript toolchain** | Not needed yet | The TypeScript UI/desktop/web-remote packages do not exist yet. This section will be updated when they are scaffolded. |
+| **Go 1.26+** (tested with 1.27.5) | Required | `go version` must work. |
+| **Git** | Required | Used by checkpoints and review/blame features; must be on `PATH`. |
+| Network access on first build (or a populated `GOMODCACHE`) | Required once | Downloads Go modules. |
+| A C compiler | Optional | Only for `-race` tests (`CGO_ENABLED=1`). |
+| `buf` + `protoc-gen-go` + `protoc-gen-connect-go` | Optional | Only when editing `.proto` files; generated bindings are committed. |
+| OS sandbox backend | Optional | Windows 11 24H2+ for AppContainer, macOS `sandbox-exec`, Linux `bwrap`. Live sandbox tests skip when unavailable. |
 
-### Quick Start
+### 2. Build
 
 ```sh
 git clone <repository-url>
 cd gandhi-gravity
-go version   # must be >= go1.26
-git --version
-```
 
-The repository root is a Go workspace (`go.work`), not a Go module, so always address modules explicitly from the repo root:
-
-```sh
-# Build and static-check everything
-go build ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/...
-go vet   ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/...
-gofmt -l packages          # must print nothing
-
-# Run the full test suite (headless, no external network, no credentials needed)
-go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...
-
-# Build the CLI into a temp directory (do not leave a gg binary in the repo root)
+# Repo root is a Go workspace, not a module — name package paths explicitly.
+# macOS / Linux / Git Bash:
 go build -o /tmp/gg ./packages/cli/cmd/gg
 ```
 
-Do **not** use `go build ./packages/...` or `go test ./packages/...` — that fails because the root is a workspace and not a module. Name each module path as shown above.
+On **Windows PowerShell/cmd**, build directly to an `.exe` on your `PATH` (Windows does not resolve extensionless binaries by command name, and `/tmp` is a Git Bash path):
 
-### Tests, Secrets & Local State
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\bin" | Out-Null
+go build -o "$env:USERPROFILE\bin\gg.exe" ./packages/cli/cmd/gg
+[Environment]::SetEnvironmentVariable(
+  "Path",
+  "$env:USERPROFILE\bin;" + [Environment]::GetEnvironmentVariable("Path", "User"),
+  "User"
+)
+# Open a new terminal, then:
+gg help
+```
 
-- Unit/integration tests are fully headless and hermetic: they use temporary `HOME`/`USERPROFILE` directories, fake providers (`httptest`), a fake keyring, and test passphrases. No real API keys, accounts, network access, or system keyring entries are required.
-- Running the real CLI manually uses `~/.gandhi-gravity/` (vault, SQLite store, `models.json`, checkpoints, `cli/settings.json`). For headless vault unlocking set `GG_VAULT_PASSPHRASE_FILE` to a `0600` file containing your passphrase; otherwise the OS keyring is used.
-- `TestStartStopRestartWithBinary` in `packages/cli/internal/servercmd` invokes `go build` via `PATH`, so `go` must be on `PATH` when running that package's tests.
+Put the binary somewhere on your `PATH` (for example `~/bin/gg` or `%USERPROFILE%\bin\gg.exe`); the `gandhi` alias / `gg install` command is not implemented yet.
 
-### Optional: Race Tests
+### 3. Add a provider key or use a local model
 
-Requires a C compiler on `PATH`:
+Keys are stored only in the encrypted local vault (`~/.gandhi-gravity/vault.enc`, backed by your OS keyring). Never pass secrets on the command line — `gg vault add` reads the key from stdin:
 
 ```sh
+# Cloud example: any OpenAI-compatible gateway (base URL required for custom endpoints)
+gg vault add openai-compatible --label "My provider" --base-url "https://api.example.com/v1"
+# (paste API key when prompted, or pipe it: printf '%s' "$KEY" | gg vault add ...)
+
+# Cloud examples: openrouter, anthropic, openai, deepseek, groq, mistral, together, fireworks, xai
+gg vault add openrouter --label "OpenRouter"
+
+# Local runtime examples (offline-capable)
+gg vault add ollama       --label "Local Ollama"
+gg vault add lmstudio     --label "LM Studio"
+gg vault add vllm         --label "vLLM"
+
+gg vault test             # probe key validity/latency
+gg vault list             # show key IDs, masked keys, providers
+```
+
+Chat adapters exist for the OpenAI-compatible family (OpenAI, OpenRouter, DeepSeek, Groq, Mistral, Together, Fireworks, xAI, `openai-compatible`, Ollama, LM Studio, vLLM) and Anthropic. Some providers (`google-genai`, `azure-foundry`, `vertex-ai`, `aws-bedrock`, `litert-lm`) can be stored in the vault but do not have chat adapters yet.
+
+### 4. Register a model
+
+```sh
+# Replace <key-id> with the ID printed by `gg vault list`.
+gg models add openai-compatible/my-model \
+  --provider-adapter openai-compatible \
+  --model-slug my-model \
+  --vault-key-id <key-id> \
+  --label "My Model"
+
+gg models list
+```
+
+Model pricing, context limits, reasoning settings and capability flags live in `~/.gandhi-gravity/config/models.json`. For tool-calling agents set `"capabilities": { "tools": true, ... }`; set `pricingPer1MTokensUsd` if you want accurate PAYG cost tracking.
+
+Point the Auto router at one or more profiles:
+
+```sh
+gg models router --enable \
+  --fast openai-compatible/my-model \
+  --coding openai-compatible/my-model \
+  --reasoning openai-compatible/my-model
+```
+
+### 5. Run your first prompt (headless)
+
+```sh
+gg -p "Summarize this repository and suggest three improvements." --model auto
+```
+
+### 6. Launch the interactive TUI
+
+```sh
+gg -i "Explain what this project does"        # initial prompt, then stay interactive
+gg -i "Continue where we left off" -c         # resume the most recent conversation
+gg -i "Review the parser" --model my-profile  # explicit model profile
+gg -i "Do the task" --mode accept-edits       # start in a specific permission mode
+```
+
+`-i` / `--prompt-interactive` opens the full-screen-capable terminal UI and keeps it open after the initial turn. Use `--alt-screen` (or `"altScreenMode": "always"` in settings) for the alternate terminal screen; inline mode is the default.
+
+---
+
+## Interactive TUI Guide
+
+The TUI is built with [Bubble Tea](https://github.com/charmbracelet/bubbletea) and uses Gandhi Gravity's obsidian/cobalt design language (with automatic plain-text fallback).
+
+### What you see
+
+- **Header bar:** `Gandhi Gravity`, the current conversation title, active model, and permission mode.
+- **Transcript:** user prompts, assistant answers, model/token/cost receipts, tool call/result lines, checkpoints, spend warnings and compaction notices.
+- **Approval / compaction cards:** focused cards for tool approvals and context-compaction choices.
+- **Composer card:** `[mode] > your draft` at the bottom; drafts are persisted per conversation under `~/.gandhi-gravity/cli/drafts/`.
+- **Footer:** quick key hints for the active view.
+- **Agent View overlay** (`Alt+[` / `Alt+]`): browse saved conversations, switch with `Enter`, return with `Esc`.
+
+### Feature tour
+
+**Chat & turns**
+- `Enter` send · `Backspace` edit · `Esc` clear draft · `Up`/`Down` command history.
+- `Ctrl+C` cancels the running turn (or clears input when idle).
+- `Ctrl+D` exits on an empty input.
+- `--mode` / `Shift+Tab` cycles execution modes: `default → accept-edits → auto → plan` (shown in the header). Plan mode blocks mutating tools and lets you explore read-only.
+- `Ctrl+O` toggles the detailed tool/model trajectory lines.
+- `/clear` (or `/new`) starts a fresh conversation view; `/exit` quits.
+
+**Permissions & approvals**
+- When a tool needs approval, the approval card shows the action and reason:
+  - `y` approve once
+  - `n` deny
+  - `A` approve everything for this session
+- `toolPermission` settings (`request-review`, `proceed-in-sandbox`, `always-proceed`, `strict`) and `agentMode` decide what runs automatically. `Deny` rules always win.
+- `--dangerously-skip-permissions` auto-approves `Ask` requests in headless mode (Deny rules still block); use only in disposable sandboxes.
+- `--sandbox` runs `run_command` inside Seatbelt / bubblewrap / AppContainer.
+
+**Context, compaction & spend safety**
+- Context ceiling: `--context-size <tokens>` or `/context [size]` (for example `/context 256k`).
+- Compaction: `--auto-compact <50-95>%|ask|off`. In `ask` mode the TUI shows the three choices:
+  1. Compact Now · 2. Summarize Partial Range (enter `FROM-TO`) · 3. Continue Without Compacting.
+- Spend circuit breakers (off by default): set `spendCaps` in `~/.gandhi-gravity/cli/settings.json`, or use `/cost cap <usd>` / `/cost reset-cap`; `--max-spend` / `GG_MAX_SPEND_USD` apply a per-run session cap. Warnings appear at 80% of a cap; hitting a cap pauses cleanly before further provider/tool calls.
+- Cost breakdown: `gg cost` or `/cost --json` in the TUI.
+
+**Checkpoints & rewind**
+- Every turn automatically snapshots the workspace into a private shadow Git store (never touches your real `.git` index/history).
+- `/rewind` opens a picker: choose a checkpoint, then one of the five atomic operations:
+  1. Restore code & conversation · 2. Restore code only · 3. Restore conversation only · 4. Summarize from here to latest · 5. Summarize start up to here.
+- Headless equivalents: `gg checkpoints list|diff|restore|gc`.
+
+**Code review & blame**
+- `/review` or `/security-review` in the TUI delegates to the review engine; headless: `gg review` / `gg security-review [path] [--branch <base>] [--stack] [--fix] [--json]`.
+- `/blame <file> [--lines L1-L2] [--json]` shows which AI turn/model/prompt authored lines; provenance is stored locally in `~/.gandhi-gravity/data/blame/provenance.sqlite`.
+
+**Pickers & slash commands**
+Type `/` for commands. Core commands available from both headless `gg -p` and the TUI:
+
+| Command | What it does |
+| :--- | :--- |
+| `/help` | List slash commands and tips |
+| `/model [id] [prompt]` | Open model picker, validate/set session model, or run one turn with `<id>` without changing the default |
+| `/resume [id]` | Pick a conversation (or switch by ID) |
+| `/rewind [id]` | Checkpoint + 5-mode rewind picker (headless: list/restore) |
+| `/plan <task>` | Run a read-only planning turn |
+| `/compact [--model id]` | Compact the current conversation transcript |
+| `/context [size]` | Show or set this conversation's context ceiling (`256k`, `1m`, `0`) |
+| `/cost [cap <$> \| reset-cap]` | Cost report or spend-cap management |
+| `/permissions [allow\|ask\|deny <rule> \| remove <rule>]` | List permission rules or edit global rules |
+| `/rename <title>` | Rename and lock the current conversation title |
+| `/diff [--stat]` | Working-tree diff |
+| `/blame <file>` | Agent Blame lookup |
+| `/review`, `/security-review` | Structured review workflows |
+| `/vault <args>` | Vault management (`/vault list`, etc.) |
+| `/keybindings` | Show keybindings file path and contents |
+| `/clear`, `/exit` | Fresh conversation view / quit |
+
+Other slash commands in the full catalog (multi-agent, browser, voice, plugins, automations, etc.) are not implemented yet.
+
+**Keybindings**
+
+Core bindings are configurable in `~/.gandhi-gravity/cli/keybindings.json`:
+
+```json
+{
+  "bindings": {
+    "cli.exit": "ctrl+d",
+    "cli.cancel": "ctrl+c",
+    "cli.escape": "esc",
+    "cli.enter": "enter",
+    "mode.cycle": "shift+tab",
+    "trajectory": "ctrl+o",
+    "agentView": "alt+["
+  }
+}
+```
+
+Missing or invalid files fall back to the defaults; conflicting duplicate keys keep the first action. Other fixed keys: `Up`/`Down` history, `Backspace`, `y`/`n`/`A` approvals, `1`/`2`/`3` in pickers, `Esc` to cancel a picker.
+
+**Color and terminal support**
+- Colors adapt to `NO_COLOR`, `TERM=dumb`, `TERM=*256color`, `COLORTERM=truecolor|24bit`, and Windows Terminal. Unsupported terminals get plain text.
+- Model/tool/provider output is stripped of terminal escape sequences and control characters before rendering.
+- Wide characters/CJK/emoji are measured with display width and truncated to the terminal width.
+- `--alt-screen` (or `"altScreenMode": "always"|"on"`) enables the alternate screen; `"auto"`/`"never"` and the default are inline.
+
+### Running the TUI without a real keyboard
+
+The TUI is normally run in a terminal. For scripted checks, use `gg -p` (headless), `gg acp` (JSON-RPC over stdio), or the TUI model tests (`go test ./packages/cli/internal/tui/...`).
+
+---
+
+## Headless CLI & Management Cheat Sheet
+
+```sh
+# Headless one-shot turns (text / json / stream-json output)
+gg -p "Summarize README.md" --output-format json
+gg -p "Fix the failing test" --model auto --sandbox --shell pwsh
+gg -p "Continue" -c                    # resume latest conversation
+gg -p "Use JSON input" --input-format json < request.json
+printf '{"type":"user","text":"hello"}\n' | gg -p --input-format stream-json
+
+# Other surfaces
+gg acp                                  # Agent Client Protocol stdio server
+gg server start | status | stop         # local loopback daemon
+
+# Review & Agent Blame
+gg review [path] [--branch main] [--stack] [--fix] [--json]
+gg security-review [path] [--fix] [--json]
+gg blame file.go [--lines 10-20] [--json]
+
+# Keys, models, cost, conversations
+gg vault <add|list|edit|test|rotate|remove|unlock|lock>
+gg models <list|add|edit <id>|sync [provider]|router>
+gg cost [--session <id>|--today|--month] [--json]
+gg conversations <list|clean|compact>
+gg trust <status|add|remove|list>
+gg local status | discover              # probe local runtimes
+gg agentview [search] [--needs-you] [--json]
+gg help <subcommand>
+```
+
+Useful flags for `gg -p` / `gg -i`: `--model`, `--mode`, `--effort`, `--thinking-budget`, `--context-size`, `--auto-compact`, `--max-spend`, `--offline`, `--sandbox`, `--shell`, `--settings '{...}'`, `--json-schema`, `--agent <name>`, `--add-dir <path>`, `--log-file <path>`, `--project <id>`, `--new-project`, `--alt-screen`. Run `gg -h` for the full list.
+
+---
+
+## Settings, Security & Privacy
+
+- **Accountless & zero telemetry:** no login, no quotas, no outbound telemetry. `--offline` (or `GG_OFFLINE=1`) blocks non-local providers.
+- **Secrets stay local:** vault keys never appear in `settings.json`, `models.json`, transcripts, logs, or Git Notes. `gg vault` prints only masked values.
+- **Permissions:** `Deny > Ask > Allow` precedence across admin/global/project/shared rule files; edits to rule files apply immediately. Default is `Ask`. Untrusted workspaces open in Restricted Mode and ignore workspace `.agents` rules/agent personas until `gg trust add`.
+- **Sandbox:** optional OS-level confinement for `run_command` (`--sandbox` or `"enableTerminalSandbox": true`). It masks `~/.ssh`, `.env*`, `.git-credentials`, and `vault.enc`; sandboxed commands receive only a minimal environment plus injected `GG_*` coordination variables.
+- **Settings file:** `~/.gandhi-gravity/cli/settings.json` (sparse JSON; unknown keys ignored). Common keys: `spendCaps`, `agentMode`, `toolPermission`, `shell`, `offlineMode`, `allowNonWorkspaceAccess`, `altScreenMode`, `checkpoints`, `agentBlame`, `contextCeiling`, `compactionMode`, `compactionThresholdPct`, `compactionModel`, `permissions`. A corrupt settings file is backed up as `settings.json.corrupted.<timestamp>` on next write.
+- **Data layout:** everything lives under `~/.gandhi-gravity/` — `vault.enc`, `data/conversations.sqlite`, `data/cost_ledger.sqlite`, `data/checkpoints/<project>/`, `data/blame/provenance.sqlite`, `config/models.json`, `config/AGENTS.md`/`GANDHI.md`, `config/agents/<name>.md`, `cli/settings.json`, `cli/keybindings.json`, `cli/drafts/`.
+- For headless vault unlocking set `GG_VAULT_PASSPHRASE_FILE` to a `0600` file containing your passphrase; otherwise the OS keyring is used.
+
+---
+
+## Known Gaps (short list)
+
+- Desktop/Web UI (`packages/ui`, `packages/desktop`, `packages/web-remote`) not built yet.
+- `--server` daemon attachment, OS sandbox 403 marker, `gg local pull`/`serve` + RAM/VRAM fit badges not implemented.
+- Multi-agent commands (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), built-in browser, voice, MCP/plugins/marketplaces, automations, generative UI, remote control relay/SSH/WSL, Standalone IDE, Python SDK are post-MVP.
+- TUI renders plain text (no markdown styling/rendering yet); full-screen pickers/`/resume` shortcuts and standalone live `gg agentview` attachment remain future work.
+- Thick edge-case coverage lives in `STATUS.md` and `docs/IMPLEMENTATION.md`.
+
+---
+
+## Development Setup
+
+### Build & verify
+
+The repository root is a Go workspace (`go.work`), not a module, so always address modules explicitly:
+
+```sh
+go build ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/...
+go vet   ./packages/proto/... ./packages/vault/... ./packages/cli/... ./packages/daemon/...
+gofmt -l packages                       # must print nothing
+
+# Hermetic tests: temp HOME, fake providers, fake keyring; no network or real keys needed
+go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...
+
+# Race tests (needs a C compiler on PATH)
 CGO_ENABLED=1 go test -race ./packages/vault/... ./packages/cli/... ./packages/daemon/...
 ```
 
-### Optional: Proto Regeneration
+Do **not** run `go test ./packages/...` — it fails because the root is a workspace. `TestStartStopRestartWithBinary` shells out to `go build`, so `go` must be on `PATH` for tests.
+
+### Optional: Proto regeneration
 
 Only when changing `packages/proto/**/*.proto`:
 
 ```sh
 go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
 go install connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.21.1
-# Install buf (a release supporting buf.yaml v2), e.g.:
 go install github.com/bufbuild/buf/cmd/buf@latest
 # Ensure $(go env GOPATH)/bin is on PATH, then from packages/proto:
 cd packages/proto
@@ -83,8 +310,20 @@ buf lint && buf generate
 
 Proto files must live at `packages/proto/<proto package path>/...` (e.g. `product/v1/conversation.proto`).
 
-## Specifications & Status
+CI (`.github/workflows/ci.yml`) runs vet, tests, race (Linux), and cross-builds on Ubuntu, macOS, and Windows.
 
-- `AGENTS.md` — engineering rules, invariants, verification gates and required slice workflow for all contributors/agents.
-- `STATUS.md` — Done / On it / To do status matrix for every requirement, command, tool and UI component.
-- `docs/IMPLEMENTATION.md` — detailed per-slice decisions, contracts, tests, deferred items and `shortcut:` notes.
+---
+
+## Specifications & Project Docs
+
+The files in `specs/` are the single source of truth for the product:
+
+- `specs/gandhi_gravity_prd.md` — Product Requirements Document
+- `specs/gandhi_gravity_fsd.md` — Functional Specification Document
+- `specs/gandhi_gravity_stitch_ui_components.md` — UI components & menus catalog
+- `specs/gandhi_gravity_design_system.md` — design tokens & visual system
+
+Working docs:
+- `AGENTS.md` — engineering rules, invariants, verification gates and slice workflow
+- `STATUS.md` — Done / On it / To do status matrix + roadmap/MVP milestones
+- `docs/IMPLEMENTATION.md` — per-slice decisions, tests, deferred items and `shortcut:` notes

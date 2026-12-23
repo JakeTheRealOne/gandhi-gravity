@@ -266,3 +266,17 @@ func TestReviewRecordsLedgerUsage(t *testing.T) {
 		t.Fatalf("ledger = %+v err=%v", entries, err)
 	}
 }
+
+func FuzzParseReviewReport(f *testing.F) {
+	f.Add(`{"mode":"review","summary":"ok","findings":[]}`)
+	f.Add("```json\n{\"mode\":\"security-review\",\"summary\":\"x\",\"findings\":[]}\n```")
+	f.Fuzz(func(t *testing.T, text string) {
+		rep, err := ParseReviewReport(text)
+		if err != nil {
+			return
+		}
+		if err := ValidateReviewReport(rep, ""); err != nil {
+			return
+		}
+	})
+}

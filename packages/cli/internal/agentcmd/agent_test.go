@@ -1065,3 +1065,14 @@ func TestHeadlessInputStreamJSON(t *testing.T) {
 		t.Fatalf("empty stream-json exit=%d stderr=%q", code, errBuf.String())
 	}
 }
+
+func TestHeadlessOneShotModelSlash(t *testing.T) {
+	env := setupHeadless(t)
+	code, out, errOut := runHeadless(t, env.ws, "-p", "/model openai/test-model hello json")
+	if code != 0 || out != "hello json\n" {
+		t.Fatalf("one-shot model exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "/model missing/model hi"); code != 1 || !strings.Contains(errOut, "/model") {
+		t.Fatalf("missing model exit=%d stderr=%q", code, errOut)
+	}
+}

@@ -246,3 +246,40 @@ func TestSlashPermissionsEditAndCostCap(t *testing.T) {
 		t.Fatalf("settings after edits = %s", raw)
 	}
 }
+
+func TestSlashSettingsCorruptionBackup(t *testing.T) {
+	env, _ := setupSlash(t)
+	cliDir := filepath.Join(os.Getenv("HOME"), ".gandhi-gravity", "cli")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cliDir, "settings.json")
+	if err := os.WriteFile(path, []byte(`{bad json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := runSlash(t, env, "/permissions allow command(echo ok)"); code != 0 || !strings.Contains(out, "allow(command(echo ok))") {
+		t.Fatalf("recover edit code=%d out=%q", code, out)
+	}
+	matches, _ := filepath.Glob(path + ".corrupted.*")
+	if len(matches) != 1 {
+		t.Fatalf("backup files = %v", matches)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(raw), "command(echo ok)") {
+		t.Fatalf("new settings = %s err=%v", raw, err)
+	}
+}
+
+func FuzzParseSlash(f *testing.F) {
+	f.Add("/code-review --fix")
+	f.Add("/")
+	f.Add("//")
+	f.Add("plain prompt")
+	f.Fuzz(func(t *testing.T, in string) {
+		name, args, ok := Parse(in)
+		if ok && name == "" {
+			t.Fatalf("ok with empty name for %q", in)
+		}
+		_ = args
+	})
+}

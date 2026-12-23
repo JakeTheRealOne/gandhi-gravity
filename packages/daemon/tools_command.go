@@ -83,7 +83,7 @@ func (e *ToolExecutor) runCommand(ctx context.Context, raw json.RawMessage) Tool
 			Cwd:     cwd,
 			Stdout:  stdout,
 			Stderr:  stderr,
-			Env:     e.mergedCommandEnv(ctx),
+			Env:     sandboxChildEnv(e.mergedCommandEnv(ctx)),
 		})
 		if runErr != nil {
 			if ctx.Err() != nil {
@@ -95,14 +95,32 @@ func (e *ToolExecutor) runCommand(ctx context.Context, raw json.RawMessage) Tool
 			exitCode = -1
 		}
 	} else {
-		// shortcut: CommandContext kills only the direct shell process; process groups/job objects need platform-specific cleanup if daemons spawn children.
-		cmd := exec.CommandContext(cmdCtx, shell.Path, shell.CommandArgs(args.Command)...)
+		cmd := exec.Command(shell.Path, shell.CommandArgs(args.Command)...)
+		pg := newProcessGroup()
+		pg.configure(cmd)
 		cmd.Dir = cwd
 		cmd.Env = e.mergedCommandEnv(ctx)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
-		runErr := cmd.Run()
-		timedOut = errors.Is(cmdCtx.Err(), context.DeadlineExceeded)
+		if err := cmd.Start(); err != nil {
+			pg.close()
+			if ctx.Err() != nil {
+				return toolError(fmt.Sprintf("run_command: %v", ctx.Err()))
+			}
+			return toolError(fmt.Sprintf("run_command: failed to start: %v", err))
+		}
+		_ = pg.onStart(cmd)
+		waitDone := make(chan error, 1)
+		go func() { waitDone <- cmd.Wait() }()
+		var runErr error
+		select {
+		case runErr = <-waitDone:
+		case <-cmdCtx.Done():
+			pg.kill()
+			runErr = <-waitDone
+			timedOut = errors.Is(cmdCtx.Err(), context.DeadlineExceeded)
+		}
+		pg.close()
 		if runErr != nil {
 			var exitErr *exec.ExitError
 			if errors.As(runErr, &exitErr) {
@@ -111,7 +129,7 @@ func (e *ToolExecutor) runCommand(ctx context.Context, raw json.RawMessage) Tool
 				if ctx.Err() != nil {
 					return toolError(fmt.Sprintf("run_command: %v", ctx.Err()))
 				}
-				return toolError(fmt.Sprintf("run_command: failed to start: %v", runErr))
+				return toolError(fmt.Sprintf("run_command: failed: %v", runErr))
 			}
 			if exitCode == 0 && timedOut {
 				exitCode = -1

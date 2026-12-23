@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -77,22 +78,26 @@ type ToolExecutorOptions struct {
 	ChildEnv map[string]string
 	// Provenance records Agent Blame hunks for successful file mutations.
 	Provenance *ProvenanceStore
+	// AllowNonWorkspace permits file tools to target paths outside workspace
+	// and mounted roots (settings.allowNonWorkspaceAccess).
+	AllowNonWorkspace bool
 }
 
 // ToolExecutor runs built-in tools gated by the permission engine and optional
 // approval callback, executing commands through the configured shell.
 type ToolExecutor struct {
-	workspace     string
-	permissions   *PermissionEngine
-	approver      PermissionApprover
-	shell         string
-	shellResolver ShellResolverOptions
-	sandbox       *Sandbox
-	now           func() time.Time
-	planOnly      atomic.Bool
-	extraRoots    []string
-	childEnv      map[string]string
-	provenance    *ProvenanceStore
+	workspace         string
+	permissions       *PermissionEngine
+	approver          PermissionApprover
+	shell             string
+	shellResolver     ShellResolverOptions
+	sandbox           *Sandbox
+	now               func() time.Time
+	planOnly          atomic.Bool
+	extraRoots        []string
+	childEnv          map[string]string
+	provenance        *ProvenanceStore
+	allowNonWorkspace bool
 }
 
 func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
@@ -129,16 +134,17 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 	}
 	planOnly := opts.PlanOnly
 	ex := &ToolExecutor{
-		workspace:     resolveSymlinksBestEffort(abs),
-		permissions:   opts.Permissions,
-		approver:      opts.Approver,
-		shell:         shell,
-		shellResolver: opts.ShellResolver,
-		sandbox:       opts.Sandbox,
-		now:           now,
-		extraRoots:    extraRoots,
-		childEnv:      copyStringMap(opts.ChildEnv),
-		provenance:    opts.Provenance,
+		workspace:         resolveSymlinksBestEffort(abs),
+		permissions:       opts.Permissions,
+		approver:          opts.Approver,
+		shell:             shell,
+		shellResolver:     opts.ShellResolver,
+		sandbox:           opts.Sandbox,
+		now:               now,
+		extraRoots:        extraRoots,
+		childEnv:          copyStringMap(opts.ChildEnv),
+		provenance:        opts.Provenance,
+		allowNonWorkspace: opts.AllowNonWorkspace,
 	}
 	ex.planOnly.Store(planOnly)
 	return ex, nil
@@ -190,11 +196,21 @@ func (e *ToolExecutor) mergedCommandEnv(ctx context.Context) []string {
 	if len(overlay) == 0 {
 		return base
 	}
+	canon := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	canonOverlay := make(map[string]string, len(overlay))
+	for k, v := range overlay {
+		canonOverlay[canon(k)] = v
+	}
 	out := make([]string, 0, len(base)+len(overlay))
 	for _, kv := range base {
 		idx := strings.IndexByte(kv, '=')
 		if idx > 0 {
-			if _, ok := overlay[kv[:idx]]; ok {
+			if _, ok := canonOverlay[canon(kv[:idx])]; ok {
 				continue
 			}
 		}
@@ -346,5 +362,19 @@ func (e *ToolExecutor) workspacePath(target string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: invalid path", ErrInvalidInput)
 	}
-	return resolveSymlinksBestEffort(abs), nil
+	resolved := resolveSymlinksBestEffort(abs)
+	if !e.allowNonWorkspace && !e.withinWorkspaceRoots(resolved) {
+		return "", fmt.Errorf("%w: path is outside the workspace (set allowNonWorkspaceAccess=true or use --add-dir)", ErrInvalidInput)
+	}
+	return resolved, nil
+}
+
+func (e *ToolExecutor) withinWorkspaceRoots(path string) bool {
+	for _, root := range append([]string{e.workspace}, e.extraRoots...) {
+		rel, err := filepath.Rel(root, path)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
 }

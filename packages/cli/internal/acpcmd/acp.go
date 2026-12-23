@@ -46,6 +46,7 @@ type sessionState struct {
 	agent  *daemon.Agent
 	cancel context.CancelFunc
 	always bool
+	runMu  sync.Mutex
 }
 
 type server struct {
@@ -213,7 +214,7 @@ func setupServer(cwd string, stdout, stderr io.Writer) (*server, []func() error,
 	closers = append(closers, prov.Close)
 	ex, err := daemon.NewToolExecutor(daemon.ToolExecutorOptions{
 		Workspace: cwd, Permissions: perms, Approver: s.approve, Shell: firstNonEmpty(settings.Shell, "auto"),
-		Provenance: prov,
+		Provenance: prov, AllowNonWorkspace: settings.AllowNonWorkspace,
 	})
 	if err != nil {
 		return fail(err)
@@ -542,6 +543,8 @@ func (s *server) handleSessionPrompt(msg *rpcMessage) {
 		s.sessions[p.SessionID] = st
 	}
 	s.sessMu.Unlock()
+	st.runMu.Lock()
+	defer st.runMu.Unlock()
 	if st.agent == nil {
 		agent, err := s.newAgentForSession(p.SessionID)
 		if err != nil {

@@ -145,3 +145,23 @@ func TestSandboxEnvOverridesTemp(t *testing.T) {
 	}
 	_ = os.DevNull
 }
+
+func TestSandboxChildEnvScrubsSecrets(t *testing.T) {
+	env := []string{
+		"PATH=/usr/bin", "HOME=/home/u", "SECRET_TOKEN=abc", "OPENROUTER_API_KEY=sk-x",
+		"GG_CSRF_TOKEN=tok", "GG_CONVERSATION_ID=c1", "HTTPS_PROXY=http://user:pass@proxy",
+		"malformed",
+	}
+	out := sandboxChildEnv(env)
+	joined := "\n" + strings.Join(out, "\n") + "\n"
+	for _, keep := range []string{"\nPATH=/usr/bin\n", "\nHOME=/home/u\n", "\nGG_CSRF_TOKEN=tok\n", "\nGG_CONVERSATION_ID=c1\n"} {
+		if !strings.Contains(joined, keep) {
+			t.Fatalf("missing allowed env %q", keep)
+		}
+	}
+	for _, drop := range []string{"SECRET_TOKEN", "OPENROUTER_API_KEY", "HTTPS_PROXY", "malformed"} {
+		if strings.Contains(joined, drop) {
+			t.Fatalf("sensitive env %q leaked", drop)
+		}
+	}
+}

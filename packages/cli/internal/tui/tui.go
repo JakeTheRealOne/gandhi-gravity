@@ -4,13 +4,17 @@ package tui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/slashcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
@@ -127,6 +131,9 @@ type Options struct {
 	ConversationID  string
 	InitialPrompt   string
 	AltScreen       bool
+	NoColor         bool
+	KeybindingsPath string
+	DraftsDir       string
 	SetMode         func(mode string)
 	ListCheckpoints func() ([]daemon.Checkpoint, error)
 	Rewind          func(ctx context.Context, checkpointID, mode string) (string, error)
@@ -156,6 +163,17 @@ type Model struct {
 	pickerItems    []string
 	pickerLabels   []string
 	pickedCheck    string
+	color          bool
+	colorLevel     int
+	width          int
+	convTitle      string
+	keyExit        string
+	keyCancel      string
+	keyEscape      string
+	keyEnter       string
+	keyMode        string
+	keyTraj        string
+	keyAgentView   string
 }
 
 type rewindDoneMsg struct {
@@ -167,12 +185,141 @@ func NewModel(opts Options) Model {
 	m := Model{
 		opts: opts, convID: opts.ConversationID, model: opts.Model, mode: opts.Mode,
 		viewMode: "chat", trajectory: true,
+		color:   !opts.NoColor && os.Getenv("NO_COLOR") == "",
+		keyExit: "ctrl+d", keyCancel: "ctrl+c", keyEscape: "esc", keyEnter: "enter",
+		keyMode: "shift+tab", keyTraj: "ctrl+o", keyAgentView: "alt+[",
 	}
 	if m.mode == "" {
 		m.mode = "default"
 	}
+	if opts.NoColor {
+		m.colorLevel = 0
+	}
+	m.color = m.colorLevel > 0
+	m.loadKeybindings()
+	m.syncConvTitle()
+	m.loadDraft()
 	m.loadTranscript()
 	return m
+}
+
+func (m *Model) draftPath() string {
+	dir := m.opts.DraftsDir
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		dir = filepath.Join(home, ".gandhi-gravity", "cli", "drafts")
+	}
+	name := "new"
+	if id := strings.TrimSpace(m.convID); id != "" {
+		clean := true
+		for _, r := range id {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+				clean = false
+				break
+			}
+		}
+		if clean && len(id) <= 100 {
+			name = id
+		}
+	}
+	return filepath.Join(dir, name+".txt")
+}
+
+func (m *Model) loadDraft() {
+	if m.input != "" {
+		return
+	}
+	path := m.draftPath()
+	if path == "" {
+		return
+	}
+	if raw, err := os.ReadFile(path); err == nil {
+		if len(raw) > 16<<10 {
+			raw = raw[:16<<10]
+		}
+		m.input = string(raw)
+	}
+}
+
+func (m *Model) saveDraft() {
+	path := m.draftPath()
+	if path == "" {
+		return
+	}
+	if m.input == "" {
+		_ = os.Remove(path)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".draft-*")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	_ = tmp.Chmod(0o600)
+	_, _ = tmp.WriteString(m.input)
+	_ = tmp.Close()
+	_ = os.Rename(name, path)
+}
+
+func (m *Model) syncConvTitle() {
+	m.convTitle = ""
+	if m.opts.Store != nil && strings.TrimSpace(m.convID) != "" {
+		if c, err := m.opts.Store.GetConversation(m.convID); err == nil {
+			m.convTitle = c.Title
+		}
+	}
+}
+
+// loadKeybindings reads ~/.gandhi-gravity/cli/keybindings.json
+// ({"bindings":{"cli.exit":"ctrl+d",...}}); invalid/missing files fall back to defaults.
+func (m *Model) loadKeybindings() {
+	path := m.opts.KeybindingsPath
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return
+		}
+		path = filepath.Join(home, ".gandhi-gravity", "cli", "keybindings.json")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var doc struct {
+		Bindings map[string]string `json:"bindings"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Bindings) == 0 {
+		return
+	}
+	used := map[string]string{}
+	set := func(dst *string, keys ...string) {
+		for _, k := range keys {
+			v := strings.ToLower(strings.TrimSpace(doc.Bindings[k]))
+			if v == "" {
+				continue
+			}
+			if owner, exists := used[v]; exists && owner != k {
+				continue // conflicting duplicate binding: keep the first action
+			}
+			used[v] = k
+			*dst = v
+			return
+		}
+	}
+	set(&m.keyExit, "cli.exit", "exit")
+	set(&m.keyCancel, "cli.cancel", "cancel")
+	set(&m.keyEscape, "cli.escape", "escape")
+	set(&m.keyEnter, "cli.enter", "send")
+	set(&m.keyMode, "mode.cycle", "nextMode")
+	set(&m.keyTraj, "trajectory", "toggleTrajectory")
+	set(&m.keyAgentView, "agentView", "agent.view")
 }
 
 func (m *Model) loadTranscript() {
@@ -206,7 +353,131 @@ func (m Model) Init() tea.Cmd {
 	return nil
 }
 
+const maxTUILines = 2000
+
+func detectColorLevel(getenv func(string) string) int {
+	if getenv("NO_COLOR") != "" {
+		return 0
+	}
+	term := strings.ToLower(getenv("TERM"))
+	if term == "dumb" {
+		return 0
+	}
+	colorterm := strings.ToLower(getenv("COLORTERM"))
+	if colorterm == "truecolor" || colorterm == "24bit" || getenv("WT_SESSION") != "" {
+		return 3
+	}
+	if strings.Contains(term, "256color") {
+		return 2
+	}
+	if strings.Contains(term, "color") || strings.Contains(term, "xterm") || term == "screen" || term == "tmux" {
+		return 2
+	}
+	return 1
+}
+
+// sanitizeTerminal strips ESC/C0/C1 control sequences and normalizes tabs so
+// untrusted model/tool/provider output cannot inject terminal escapes.
+func sanitizeTerminal(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == 0x1b, r == 0x7f:
+			continue
+		case r == '\r':
+			continue
+		case r == '\t':
+			b.WriteString("  ")
+		case r == '\n':
+			b.WriteByte('\n')
+		case r < 0x20, r >= 0x80 && r <= 0x9f:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func truncateDisplay(s string, width int) string {
+	if width <= 0 {
+		return s
+	}
+	if runewidth.StringWidth(s) <= width {
+		return s
+	}
+	var b strings.Builder
+	used := 0
+	for _, r := range s {
+		w := runewidth.RuneWidth(r)
+		if used+w > width-1 {
+			break
+		}
+		b.WriteRune(r)
+		used += w
+	}
+	return b.String() + "…"
+}
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.safeUpdate(msg)
+	if mm, ok := next.(Model); ok {
+		if mm.input != m.input {
+			mm.saveDraft()
+		}
+		if mm.quitting {
+			mm.shutdown()
+		}
+		if len(mm.lines) > maxTUILines {
+			mm.lines = append([]string(nil), mm.lines[len(mm.lines)-maxTUILines:]...)
+		}
+		next = mm
+	}
+	return next, cmd
+}
+
+func (m Model) safeUpdate(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
+	defer func() {
+		if r := recover(); r != nil {
+			m.lines = append(m.lines, fmt.Sprintf("error: TUI recovered from panic: %v", r))
+			next, cmd = m, nil
+		}
+	}()
+	return m.rawUpdate(msg)
+}
+
+func (m *Model) shutdown() {
+	m.saveDraft()
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
+	if m.pendingApprove != nil {
+		select {
+		case m.pendingApprove.Reply <- false:
+		default:
+		}
+		m.pendingApprove = nil
+	}
+	if m.pendingAsk != nil {
+		select {
+		case m.pendingAsk.Reply <- daemon.CompactionDecision{Action: daemon.CompactionActionContinue}:
+		default:
+		}
+		m.pendingAsk = nil
+	}
+}
+
+func (m Model) View() (out string) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = fmt.Sprintf("Gandhi Gravity — TUI error: %v\n", r)
+		}
+	}()
+	return m.rawView()
+}
+
+func (m Model) rawUpdate(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case InitialPromptMsg:
 		return m.submit(msg.Text)
@@ -238,6 +509,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cancel = nil
 		if msg.Result.ConversationID != "" {
 			m.convID = msg.Result.ConversationID
+			m.syncConvTitle()
 		}
 		if m.planRestore != "" {
 			restore := m.planRestore
@@ -258,6 +530,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				badge, msg.Result.Usage.InputTokens, msg.Result.Usage.OutputTokens, msg.Result.Usage.CacheReadTokens, msg.Result.CostUSD))
 		}
 		return m, nil
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		return m, nil
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
@@ -266,6 +541,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	if key == m.keyExit && m.input == "" {
+		m.quitting = true
+		m.shutdown()
+		return m, tea.Quit
+	}
 	if m.pendingApprove != nil {
 		p := m.pendingApprove
 		switch key {
@@ -354,25 +634,25 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch key {
-	case "ctrl+d":
+	case m.keyExit:
 		if m.input == "" {
 			m.quitting = true
 			return m, tea.Quit
 		}
-	case "ctrl+c":
+	case m.keyCancel:
 		if m.busy && m.cancel != nil {
 			m.cancel()
 			m.lines = append(m.lines, "— cancelling turn —")
 			return m, nil
 		}
 		m.input = ""
-	case "esc":
+	case m.keyEscape:
 		m.input = ""
-	case "shift+tab":
+	case m.keyMode:
 		m.cycleMode()
-	case "alt+[", "alt+]":
+	case m.keyAgentView, "alt+]":
 		m.openAgentView()
-	case "ctrl+o":
+	case m.keyTraj:
 		m.trajectory = !m.trajectory
 	case "up":
 		if len(m.history) > 0 {
@@ -391,7 +671,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.histIdx = len(m.history)
 			m.input = ""
 		}
-	case "enter":
+	case m.keyEnter:
 		text := strings.TrimSpace(m.input)
 		if text == "" {
 			return m, nil
@@ -401,6 +681,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.input = ""
+		m.saveDraft()
 		m.history = append(m.history, text)
 		m.histIdx = len(m.history)
 		return m.submit(text)
@@ -465,6 +746,7 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 			case "clear":
 				m.lines = nil
 				m.convID = ""
+				m.convTitle = ""
 				m.lines = append(m.lines, "— new conversation —")
 				return m, nil
 			case "model":
@@ -482,6 +764,13 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 					}
 					m.startPicker("model", "Select session model:", items, labels)
 					return m, nil
+				}
+				if len(args) >= 2 && args[0] != "router" && m.opts.Registry != nil {
+					if _, err := m.opts.Registry.Get(args[0]); err != nil {
+						m.lines = append(m.lines, "error: "+err.Error())
+						return m, nil
+					}
+					return m.startTurnWithModel(strings.Join(args[1:], " "), args[0])
 				}
 				if len(args) == 1 && args[0] != "router" && m.opts.Registry != nil {
 					if _, err := m.opts.Registry.Get(args[0]); err != nil {
@@ -583,11 +872,19 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) startTurn(prompt string) (tea.Model, tea.Cmd) {
+	return m.startTurnWithModel(prompt, "")
+}
+
+func (m Model) startTurnWithModel(prompt, modelOverride string) (tea.Model, tea.Cmd) {
 	m.busy = true
 	m.lines = append(m.lines, "> "+prompt)
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
-	in := daemon.TurnInput{ConversationID: m.convID, Prompt: prompt, Model: m.model}
+	model := m.model
+	if modelOverride != "" {
+		model = modelOverride
+	}
+	in := daemon.TurnInput{ConversationID: m.convID, Prompt: prompt, Model: model}
 	run := m.opts.RunTurn
 	return m, func() tea.Msg {
 		if run == nil {
@@ -627,11 +924,8 @@ func eventLine(ev daemon.TurnEvent) string {
 		}
 		return fmt.Sprintf("· model call #%d in=%d out=%d $%.6f", ev.Iteration, in, out, ev.CostUSD)
 	case daemon.EventToolCall:
-		args := string(ev.ToolArguments)
-		if len(args) > 120 {
-			args = args[:120] + "…"
-		}
-		return fmt.Sprintf("→ tool %s %s", ev.ToolName, args)
+		args := truncateDisplay(sanitizeTerminal(string(ev.ToolArguments)), 120)
+		return fmt.Sprintf("→ tool %s %s", sanitizeTerminal(ev.ToolName), args)
 	case daemon.EventToolResult:
 		status := "ok"
 		if ev.ToolDenied {
@@ -656,42 +950,218 @@ func eventLine(ev daemon.TurnEvent) string {
 	return ""
 }
 
-func (m Model) View() string {
+const (
+	ansiReset   = "\x1b[0m"
+	ansiAccent  = "\x1b[38;2;47;113;227m"
+	ansiFg      = "\x1b[38;2;255;255;255m"
+	ansiMuted   = "\x1b[38;2;161;161;170m"
+	ansiBorder  = "\x1b[38;2;35;35;41m"
+	ansiSuccess = "\x1b[38;2;34;197;94m"
+	ansiWarning = "\x1b[38;2;245;158;11m"
+	ansiError   = "\x1b[38;2;255;84;73m"
+	ansiViolet  = "\x1b[38;2;124;92;255m"
+	ansiBgAlt   = "\x1b[48;2;20;20;23m"
+	ansiBgSel   = "\x1b[48;2;28;28;33m"
+)
+
+var basicColors = map[string]string{
+	ansiAccent: "\x1b[34m", ansiFg: "\x1b[37m", ansiMuted: "\x1b[90m", ansiBorder: "\x1b[90m",
+	ansiSuccess: "\x1b[32m", ansiWarning: "\x1b[33m", ansiError: "\x1b[31m", ansiViolet: "\x1b[35m",
+	ansiBgAlt: "", ansiBgSel: "\x1b[44m",
+}
+var color256 = map[string]string{
+	ansiAccent: "\x1b[38;5;69m", ansiFg: "\x1b[38;5;255m", ansiMuted: "\x1b[38;5;247m", ansiBorder: "\x1b[38;5;236m",
+	ansiSuccess: "\x1b[38;5;41m", ansiWarning: "\x1b[38;5;214m", ansiError: "\x1b[38;5;203m", ansiViolet: "\x1b[38;5;99m",
+	ansiBgAlt: "\x1b[48;5;234m", ansiBgSel: "\x1b[48;5;236m",
+}
+
+func (m Model) paint(code, text string) string {
+	text = sanitizeTerminal(text)
+	if m.colorLevel <= 0 || code == "" {
+		return text
+	}
+	if m.colorLevel == 3 {
+		return code + text + ansiReset
+	}
+	if m.colorLevel == 2 {
+		if c, ok := color256[code]; ok && c != "" {
+			return c + text + ansiReset
+		}
+	}
+	if c, ok := basicColors[code]; ok && c != "" {
+		return c + text + ansiReset
+	}
+	return text
+}
+
+func (m Model) divider() string {
+	w := m.width
+	if w <= 0 {
+		w = 64
+	}
+	if w > 100 {
+		w = 100
+	}
+	return m.paint(ansiBorder, strings.Repeat("─", w))
+}
+
+func (m Model) styleLine(line string) string {
+	line = truncateDisplay(sanitizeTerminal(line), m.width)
+	if !m.color {
+		return line
+	}
+	switch {
+	case strings.HasPrefix(line, "> "):
+		return ansiAccent + line + ansiReset
+	case strings.HasPrefix(line, "error:"):
+		return ansiError + line + ansiReset
+	case strings.HasPrefix(line, "⚠") || strings.HasPrefix(line, "⏸"):
+		return ansiWarning + line + ansiReset
+	case strings.HasPrefix(line, "↺") || strings.HasPrefix(line, "⇣"):
+		return ansiViolet + line + ansiReset
+	case strings.HasPrefix(line, "→") || strings.HasPrefix(line, "←") || strings.HasPrefix(line, "·") || strings.HasPrefix(line, "—") || strings.HasPrefix(line, "[role]") || strings.HasPrefix(line, "["):
+		return ansiMuted + line + ansiReset
+	case strings.Contains(line, "| $"):
+		return ansiMuted + line + ansiReset
+	}
+	return ansiFg + line + ansiReset
+}
+
+func (m Model) headerLine() string {
+	title := m.convTitle
+	if title == "" {
+		title = "New Conversation"
+	}
+	model := m.model
+	if model == "" {
+		model = "auto"
+	}
+	line := fmt.Sprintf(" Gandhi Gravity   %s   ·   %s   ·   %s ", sanitizeTerminal(title), sanitizeTerminal(model), m.mode)
+	line = truncateDisplay(line, m.width)
+	if m.color {
+		code := ansiBgAlt + ansiFg
+		if m.colorLevel == 2 {
+			code = color256[ansiBgAlt] + color256[ansiFg]
+		} else if m.colorLevel == 1 {
+			code = "\x1b[47;30m"
+		}
+		return code + line + ansiReset
+	}
+	return line
+}
+
+func (m Model) cardBox(title string, lines []string) string {
+	width := m.width
+	if width <= 0 || width > 84 {
+		width = 76
+	}
+	if width < 12 {
+		width = 12
+	}
 	var b strings.Builder
+	border := strings.Repeat("─", width-2)
+	b.WriteString(m.paint(ansiAccent, "╭─ "+title+" "+strings.Repeat("─", max(0, width-4-len(title)))) + "\n")
+	for _, l := range lines {
+		b.WriteString(m.paint(ansiAccent, "│ ") + truncateDisplay(sanitizeTerminal(l), m.width) + "\n")
+	}
+	b.WriteString(m.paint(ansiAccent, "╰"+border+"╯"))
+	return b.String()
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func (m Model) rawView() string {
 	if m.viewMode == "agentview" {
-		b.WriteString("Agent View — Conversations\n\n")
+		var b strings.Builder
+		b.WriteString(m.paint(ansiAccent, "◈ Agent View") + "  " + m.paint(ansiMuted, "Conversations") + "\n")
+		b.WriteString(m.divider() + "\n")
 		if len(m.conversations) == 0 {
-			b.WriteString("No conversations.\n")
+			b.WriteString(m.paint(ansiMuted, "No conversations yet.") + "\n")
 		}
 		for i, c := range m.conversations {
 			prefix := "  "
+			line := fmt.Sprintf("%s%s  %s  %s  %s", prefix, c.ID, c.Title, c.Model, c.UpdatedAt.Format(time.RFC3339))
+			line = truncateDisplay(sanitizeTerminal(line), m.width)
 			if i == m.viewSel {
-				prefix = "> "
+				line = truncateDisplay(fmt.Sprintf("▸ %s  %s  %s  %s", sanitizeTerminal(c.ID), sanitizeTerminal(c.Title), sanitizeTerminal(c.Model), c.UpdatedAt.Format(time.RFC3339)), m.width)
+				if m.color {
+					sel := ansiBgSel + ansiAccent
+					if m.colorLevel == 2 {
+						sel = color256[ansiBgSel] + color256[ansiAccent]
+					} else if m.colorLevel == 1 {
+						sel = "\x1b[44;97m"
+					}
+					b.WriteString(sel + line + ansiReset + "\n")
+				} else {
+					b.WriteString(line + "\n")
+				}
+				continue
 			}
-			fmt.Fprintf(&b, "%s%s  %s  %s\n", prefix, c.ID, c.Title, c.UpdatedAt.Format(time.RFC3339))
+			b.WriteString(m.paint(ansiFg, line) + "\n")
 		}
-		b.WriteString("\n↑/↓ select · Enter open · Esc back\n")
+		b.WriteString("\n" + m.paint(ansiMuted, truncateDisplay("↑/↓ Select · Enter Open · Esc Back", m.width)) + "\n")
 		return b.String()
 	}
+	var b strings.Builder
+	b.WriteString(m.headerLine() + "\n")
+	b.WriteString(m.divider() + "\n")
+	if len(m.lines) == 0 && m.pendingApprove == nil && m.pendingAsk == nil && m.pickerKind == "" {
+		b.WriteString("\n")
+		b.WriteString(m.paint(ansiAccent, "  ◆ GANDHI GRAVITY") + "\n")
+		b.WriteString(m.paint(ansiMuted, "  Ask anything, @ to mention, / for actions") + "\n")
+		b.WriteString(m.paint(ansiMuted, "  /help lists slash commands · /exit or Ctrl+D quits") + "\n\n")
+	}
 	for _, line := range m.lines {
-		b.WriteString(line + "\n")
+		b.WriteString(m.styleLine(line) + "\n")
 	}
 	if m.pendingApprove != nil {
-		fmt.Fprintf(&b, "\nApproval required: %s(%s) — %s\n[y] approve  [n] deny  [A] always approve this session\n> %s", m.pendingApprove.Request.Action, m.pendingApprove.Request.Target, m.pendingApprove.Decision.Reason, m.input)
+		body := []string{
+			fmt.Sprintf("%s(%s)", m.pendingApprove.Request.Action, m.pendingApprove.Request.Target),
+			m.paint(ansiMuted, m.pendingApprove.Decision.Reason),
+			"",
+			m.paint(ansiSuccess, "[y]") + " Approve once   " + m.paint(ansiError, "[n]") + " Deny   " + m.paint(ansiAccent, "[A]") + " Always approve this session",
+		}
+		b.WriteString("\n" + m.cardBox("Approval required", body) + "\n")
 		return b.String()
 	}
 	if m.pendingAsk != nil {
-		fmt.Fprintf(&b, "\nContext threshold reached (%d/%d tokens). [1] Compact Now  [2] Summarize Partial Range  [3] Continue Without Compacting\n> %s", m.pendingAsk.Info.EstimatedTokens, m.pendingAsk.Info.Ceiling, m.input)
+		prompt := fmt.Sprintf("Context threshold reached (%d/%d estimated tokens, threshold %d%%).", m.pendingAsk.Info.EstimatedTokens, m.pendingAsk.Info.Ceiling, m.pendingAsk.Info.ThresholdPct)
+		method := m.paint(ansiAccent, "[1]") + " Compact Now   " + m.paint(ansiAccent, "[2]") + " Summarize Partial Range   " + m.paint(ansiAccent, "[3]") + " Continue Without Compacting"
 		if m.askRange {
-			fmt.Fprintf(&b, "  (enter FROM-TO, entries 0-%d)", m.pendingAsk.Info.EntryCount-1)
+			method = fmt.Sprintf("Summarize entries FROM-TO (0-%d): %s", m.pendingAsk.Info.EntryCount-1, m.input)
 		}
+		b.WriteString("\n" + m.cardBox("Compaction", []string{prompt, method}) + "\n")
 		return b.String()
 	}
 	if m.busy {
-		b.WriteString("\n… working (Ctrl+C to cancel)\n")
+		b.WriteString("\n" + truncateDisplay(m.paint(ansiWarning, "  … working  ")+"(Ctrl+C to cancel)", m.width) + "\n")
 	}
-	fmt.Fprintf(&b, "\n[%s] > %s\n", m.mode, m.input)
-	b.WriteString("Enter send · Shift+Tab mode · Ctrl+O trajectory · Alt+[ agent view · Ctrl+D exit\n")
+	// Composer card
+	composer := fmt.Sprintf("[%s] > %s▌", m.mode, m.input)
+	borderW := 58
+	if m.width > 0 {
+		borderW = m.width - 2
+		if borderW > 58 {
+			borderW = 58
+		}
+		if borderW < 4 {
+			borderW = 4
+		}
+	}
+	if m.color {
+		b.WriteString("\n" + m.paint(ansiBorder, "╭"+strings.Repeat("─", borderW)) + "\n")
+		b.WriteString(m.paint(ansiAccent, "│ ") + m.paint(ansiFg, truncateDisplay(composer, m.width)) + "\n")
+		b.WriteString(m.paint(ansiBorder, "╰"+strings.Repeat("─", borderW)) + "\n")
+	} else {
+		b.WriteString("\n" + truncateDisplay(composer, m.width) + "\n")
+	}
+	footer := "Shift+Tab Mode · Ctrl+O Trajectory · Alt+[ Agent View · Ctrl+D Exit · /help"
+	b.WriteString(m.paint(ansiMuted, truncateDisplay(footer, m.width)) + "\n")
 	return b.String()
 }
 

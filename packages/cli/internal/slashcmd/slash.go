@@ -53,6 +53,8 @@ const helpText = `Slash commands (core set):
   /review [args...]     Run /review (supports --branch, --stack, --fix, --json)
   /security-review [args...] Run /security-review
   /plan <task>          Run a read-only planning turn
+  /keybindings          Show keybindings.json path and active bindings
+  /keybindings          Show keybindings.json path and active bindings
   /clear                Clear the conversation view (TUI)
   /exit                 Exit
 Use --disable-slash-commands to send a leading "/" prompt literally.
@@ -135,6 +137,8 @@ func Dispatch(ctx context.Context, env Env, input string) (code int, handled boo
 		return runRename(env, args), true
 	case "rewind":
 		return runRewind(env, args), true
+	case "keybindings":
+		return runKeybindings(env), true
 	case "permissions":
 		if len(args) > 0 {
 			return runPermissionsEdit(env, args), true
@@ -460,7 +464,9 @@ func readSettingsMap() (string, map[string]json.RawMessage, error) {
 	}
 	doc := map[string]json.RawMessage{}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", nil, fmt.Errorf("invalid settings.json: %w", err)
+		backup := fmt.Sprintf("%s.corrupted.%d", path, time.Now().Unix())
+		_ = os.Rename(path, backup)
+		return path, map[string]json.RawMessage{}, nil
 	}
 	return path, doc, nil
 }
@@ -619,5 +625,26 @@ func runPermissionsEdit(env Env, args []string) int {
 		return 1
 	}
 	fmt.Fprintf(env.Stdout, "Global rule %s(%s)\n", action, rule)
+	return 0
+}
+
+func runKeybindings(env Env) int {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "slash /keybindings: %v\n", err)
+		return 1
+	}
+	path := filepath.Join(home, ".gandhi-gravity", "cli", "keybindings.json")
+	raw, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		fmt.Fprintf(env.Stdout, "Keybindings file: %s (not created; built-in defaults are active).\n", path)
+		fmt.Fprintln(env.Stdout, `Create it as {"bindings":{"cli.exit":"ctrl+d","mode.cycle":"shift+tab","trajectory":"ctrl+o","agentView":"alt+["}}.`)
+	case err != nil:
+		fmt.Fprintf(env.Stderr, "slash /keybindings: %v\n", err)
+		return 1
+	default:
+		fmt.Fprintf(env.Stdout, "Keybindings file: %s\n%s", path, string(raw))
+	}
 	return 0
 }

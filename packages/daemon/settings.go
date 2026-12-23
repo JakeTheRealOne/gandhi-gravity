@@ -183,6 +183,7 @@ type CLISettings struct {
 	Checkpoints            CheckpointsSettings  `json:"checkpoints,omitempty"`
 	AgentBlame             AgentBlameSettings   `json:"agentBlame,omitempty"`
 	SandboxProxy           string               `json:"sandboxProxy,omitempty"`
+	AltScreenMode          string               `json:"altScreenMode,omitempty"`
 }
 
 // Validate checks settings values that are consumed (or reserved) by the CLI.
@@ -229,6 +230,11 @@ func (s CLISettings) Validate() error {
 	}
 	if s.Checkpoints.RetentionDays < 0 || s.Checkpoints.RetentionDays > 3650 {
 		return fmt.Errorf("%w: checkpoints.retentionDays must be 0-3650", ErrInvalidInput)
+	}
+	switch strings.ToLower(strings.TrimSpace(s.AltScreenMode)) {
+	case "", "auto", "always", "never", "on", "off":
+	default:
+		return fmt.Errorf("%w: altScreenMode must be auto, always, never, on, or off", ErrInvalidInput)
 	}
 	return nil
 }

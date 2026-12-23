@@ -238,6 +238,7 @@ func TestCLISettingsExtendedKeys(t *testing.T) {
 		{"checkpoint max", `{"checkpoints":{"maxCount":10001}}`},
 		{"retention max", `{"checkpoints":{"retentionDays":3651}}`},
 		{"planner whitespace", `{"orchestrator":{"planner":"a b"}}`},
+		{"bad altScreenMode", `{"altScreenMode":"sometimes"}`},
 	}
 	for _, tc := range cases {
 		p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".json")

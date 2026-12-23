@@ -684,6 +684,52 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `tui`, `acpcmd`, `slashcmd`, `agentcmd`, `agentviewcmd`.
 
+### A7 polish — TUI Theme, Keybindings, altScreenMode, One-Shot /model, Workspace Boundary (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/cli/internal/tui/tui.go` — design-system styling without new deps: obsidian surfaces (`#070708`/`#141417` backgrounds for header/composer), hairline dividers (`#232329`), cobalt accent `#2F71E3` for prompts/active elements, muted `#A1A1AA` for tools/events, amber warnings, red errors, violet checkpoints, emerald success; header bar (wordmark, conversation title, model, mode); home splash ("Ask anything, @ to mention, / for actions"); boxed Approval and Compaction cards; highlighted Agent View selection; composer card; footer key hint; `NO_COLOR` / `Options.NoColor` disables ANSI codes. Added `WindowSizeMsg` width capture for divider sizing.
+* `packages/cli/internal/tui/tui.go` — `keybindings.json` loader (`~/.gandhi-gravity/cli/keybindings.json`, `{"bindings":{...}}`, actions `cli.exit`, `cli.cancel`, `cli.escape`, `cli.enter`, `mode.cycle`, `trajectory`, `agentView`; invalid/missing falls back to defaults); `/model <id> <prompt>` one-shot turn override without changing session default; conversation title tracking.
+* `packages/daemon/settings.go` + `agentcmd` — `altScreenMode` key (`auto|always|never|on|off`) wired for `-i` TUI (`always`/`on` enable alt screen; `--alt-screen` flag overrides).
+* `packages/daemon/tools.go` + `agentcmd`/`acpcmd` — `ToolExecutorOptions.AllowNonWorkspace` backed by `allowNonWorkspaceAccess` setting: file tools reject paths outside workspace/`--add-dir` roots unless true (clear error, permission still applies).
+* `packages/cli/internal/slashcmd/slash.go` — `/keybindings` prints path and file content or defaults hint; help updated.
+* Tests: TUI keybindings/one-shot model/NO_COLOR test; daemon workspace boundary test; `altScreenMode` validation case.
+
+**Design decisions & shortcuts:**
+* TUI styling uses direct truecolor ANSI sequences (no Lip Gloss dependency) and respects `NO_COLOR`; markdown/colors inside message bodies are still plain text.
+* `keybindings.json` schema is a project convention (`bindings` map of action→key string) since FSD names the file and actions but no JSON schema; protected defaults are used when keys are missing/empty.
+* Workspace boundary enforcement happens before permission evaluation in file tools; `run_command` cwd was already root-checked.
+
+**Remaining A7 (unchanged):** `--server` attach, sandbox 403 marker, `gg local pull`/`serve` + RAM/VRAM badges, `/resume` Ctrl+F/F2/F4 shortcuts, project/shared permission editing, full-screen live `gg agentview`, `artifactReviewPolicy`/`sandboxProxy`/`orchestrator` enforcement (feature backends pending), A7.6 interactive TUI PTY gate.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `tui`, `acpcmd`, `agentcmd`.
+
+### Portability & Reliability P0 (partial) — TUI Hardening, Config Recovery, CI Matrix (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/cli/internal/tui/tui.go`:
+  * `sanitizeTerminal` strips ESC/C0/C1/DEL (tabs → spaces) from all rendered lines/headers/cards/events; `truncateDisplay` uses `go-runewidth` (CJK/emoji safe) with width from `WindowSizeMsg`; `NO_COLOR` disables styling.
+  * Color capability levels via `detectColorLevel` (`NO_COLOR`/`TERM=dumb` → plain; `COLORTERM=truecolor|24bit`/`WT_SESSION` → truecolor; `*256color`/xterm → 256; fallback 16-color) with `color256`/`basicColors` mappings in `paint`.
+  * `Update`/`View` panic recovery wrappers (`safeUpdate`, `View` defer) keep the TUI alive and show an error line instead of crashing the process.
+  * `maxTUILines = 2000` scrollback cap enforced in the `Update` wrapper; width-aware header/composer/footer/approval/compaction cards and Agent View rows.
+  * `shutdown()` cancels active turn, resolves pending approval (`false`) and compaction ask (`continue`) on quit; exit key works even while an approval card is pending.
+  * Keybindings loader rejects duplicate/conflicting key assignments (first action wins); missing/invalid files fall back to defaults.
+* `packages/daemon/tools.go` — `mergedCommandEnv` overlays env case-insensitively on Windows (canonical uppercase compare) preventing duplicate `Path`/`PATH`; workspace boundary enforcement `AllowNonWorkspace`.
+* `packages/cli/internal/acpcmd/acp.go` — per-session `runMu` serializes concurrent `session/prompt` calls for the same session.
+* `packages/cli/internal/slashcmd/slash.go` — corrupted `settings.json` is renamed to `settings.json.corrupted.<unix>` and replaced with an empty doc on next write (no silent overwrite).
+* `.github/workflows/ci.yml` — ubuntu/macos/windows matrix: gofmt (non-Windows), `go vet`, full tests; Linux race suite and linux/darwin/windows cross-builds.
+* Tests: TUI sanitizer/width/CJK/line-cap/color-level/quit-unblocks-approval-and-ask/NO_COLOR tests + `FuzzSanitizeTerminal`; slash settings corruption backup + `FuzzParseSlash`; review `FuzzParseReviewReport`; daemon env overlay/workspace boundary tests.
+
+**Remaining from the plan (not yet implemented; tracked in STATUS):**
+* ~~Process-tree termination (Unix process groups / Windows Job Objects) for `run_command` timeouts and cancellations.~~ Implemented: `procgroup_unix.go` (`Setpgid` + kill `-pgid`), `procgroup_windows.go` (Job Object `KILL_ON_JOB_CLOSE`, `TerminateJobObject`), manual start/wait select in unsandboxed `run_command`; tested with delayed child marker.
+* One global advisory-locked atomic writer for settings/keybindings/trust/models (currently per-writer temp+rename; vault mtime lock unchanged, needs security review for vault change).
+* Proxy env wiring in provider clients, retry/backoff/cancellation hardening.
+* Sandbox: ~~env allowlist/scrub~~ implemented (`sandboxChildEnv`: OS allowlist + `GG_*` only; tested); `--add-dir` binding and live macOS/Linux sandbox CI jobs still open.
+* TUI PTY integration tests (Unix pty / Windows ConPTY), ~~draft persistence~~ implemented (`~/.gandhi-gravity/cli/drafts/<conversation>.txt`, saved on input change/submit, restored on start), markdown rendering, `/resume` shortcuts, full-screen `gg agentview`.
+* ACP backpressure/write-error handling, message-size limits, token streaming.
+* Structured local crash/diagnostic logs, provider retries, portable RAM/VRAM probing, P2 polish.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes across all CLI/daemon packages.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)

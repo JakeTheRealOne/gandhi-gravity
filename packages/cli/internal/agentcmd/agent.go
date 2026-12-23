@@ -312,6 +312,12 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	if setFlags["mode"] && modeFlag != "" {
 		mode = strings.ToLower(strings.TrimSpace(modeFlag))
 	}
+	if !setFlags["alt-screen"] {
+		switch strings.ToLower(strings.TrimSpace(settings.AltScreenMode)) {
+		case "always", "on":
+			altScreen = true
+		}
+	}
 	var control *tui.Control
 	if interactiveMode {
 		control = tui.NewControl(mode)
@@ -382,6 +388,13 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 				}
 				prompt = strings.Join(cmdArgs, " ")
 				mode = "plan"
+			} else if cmdName == "model" && len(cmdArgs) >= 2 && cmdArgs[0] != "router" {
+				if _, err := registry.Get(cmdArgs[0]); err != nil {
+					fmt.Fprintf(stderr, "gg: /model: %v\n", err)
+					return 1
+				}
+				model = cmdArgs[0]
+				prompt = strings.Join(cmdArgs[1:], " ")
 			} else {
 				code, handled := slashcmd.Dispatch(context.Background(), slashcmd.Env{
 					Cwd: cwd, Stdin: stdin, Stdout: stdout, Stderr: stderr,
@@ -507,6 +520,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		ExtraWorkspaceRoots: extraRoots,
 		ChildEnv:            serverEnv,
 		Provenance:          provenance,
+		AllowNonWorkspace:   settings.AllowNonWorkspace,
 	})
 	if err != nil {
 		return fail(stderr, err)

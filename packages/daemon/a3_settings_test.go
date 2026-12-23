@@ -136,3 +136,45 @@ func quoteJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestToolExecutorWorkspaceBoundary(t *testing.T) {
+	ws := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "o.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng, _ := newTestPermissionEngine(t, ws)
+	approveAll := func(context.Context, PermissionRequest, Decision) (bool, error) { return true, nil }
+	ex, err := NewToolExecutor(ToolExecutorOptions{Workspace: ws, Permissions: eng, Approver: approveAll})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]any{"path": outsideFile})
+	res := ex.Execute(context.Background(), ToolCall{ID: "1", Name: "read_file", Arguments: args})
+	if !res.IsError || !strings.Contains(res.Output, "outside the workspace") {
+		t.Fatalf("outside read without flag = %+v", res)
+	}
+	allowEx, err := NewToolExecutor(ToolExecutorOptions{Workspace: ws, Permissions: eng, Approver: approveAll, AllowNonWorkspace: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = allowEx.Execute(context.Background(), ToolCall{ID: "2", Name: "read_file", Arguments: args})
+	if res.IsError || !strings.Contains(res.Output, "outside") {
+		t.Fatalf("outside read with flag = %+v", res)
+	}
+	// --add-dir mounted root still allowed with flag false.
+	extra := t.TempDir()
+	extraFile := filepath.Join(extra, "e.txt")
+	if err := os.WriteFile(extraFile, []byte("extra\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mountEx, err := NewToolExecutor(ToolExecutorOptions{Workspace: ws, Permissions: eng, Approver: approveAll, ExtraWorkspaceRoots: []string{extra}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eargs, _ := json.Marshal(map[string]any{"path": extraFile})
+	if res := mountEx.Execute(context.Background(), ToolCall{ID: "3", Name: "read_file", Arguments: eargs}); res.IsError {
+		t.Fatalf("extra root read = %+v", res)
+	}
+}
