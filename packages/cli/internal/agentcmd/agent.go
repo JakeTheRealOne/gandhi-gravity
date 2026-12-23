@@ -20,6 +20,7 @@ const usageText = `Usage: gg -p <prompt> [flags]
 
   -p, --print, --prompt <text>    Run a single prompt non-interactively (headless).
   --model <id>                    Model profile ID from models.json, or "auto" (default).
+  -c, --continue                  Resume the most recent conversation in the local store.
   --conversation <id>             Continue an existing conversation by ID.
   --output-format <fmt>           text (default) or json.
   --input-format <fmt>            text (default).
@@ -42,11 +43,13 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 
 	var prompt, model, conversation, outputFormat, inputFormat, shell string
 	var timeout time.Duration
-	var offline, disableSlash, skipPermissions, sandboxEnabled bool
+	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv bool
 	fs.StringVar(&prompt, "p", "", "")
 	fs.StringVar(&prompt, "print", "", "")
 	fs.StringVar(&prompt, "prompt", "", "")
 	fs.StringVar(&model, "model", "", "")
+	fs.BoolVar(&continueConv, "c", false, "")
+	fs.BoolVar(&continueConv, "continue", false, "")
 	fs.StringVar(&conversation, "conversation", "", "")
 	fs.StringVar(&outputFormat, "output-format", "text", "")
 	fs.StringVar(&inputFormat, "input-format", "text", "")
@@ -93,6 +96,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "gg: --print-timeout must be >= 0")
 		return 2
 	}
+	if continueConv && strings.TrimSpace(conversation) != "" {
+		fmt.Fprintln(stderr, "gg: -c/--continue and --conversation are mutually exclusive")
+		return 2
+	}
 	// shortcut: slash commands are not implemented yet, so leading "/" prompts are always passed literally.
 	_ = disableSlash
 	if !offline {
@@ -115,6 +122,16 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		return fail(stderr, err)
 	}
 	defer store.Close()
+	if continueConv {
+		recent, err := store.ListConversations(daemon.ListConversationsInput{PageSize: 1})
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if len(recent.Conversations) == 0 {
+			return fail(stderr, errors.New("no conversation to continue"))
+		}
+		conversation = recent.Conversations[0].ID
+	}
 	registry, err := daemon.OpenModelRegistry(daemon.ModelRegistryOptions{})
 	if err != nil {
 		return fail(stderr, err)

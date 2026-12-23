@@ -385,3 +385,44 @@ func TestHeadlessTimeoutOfflineAndArgErrors(t *testing.T) {
 		t.Fatalf("bad conversation exit=%d stderr=%q", code, errOut)
 	}
 }
+
+func TestHeadlessContinueResumesMostRecent(t *testing.T) {
+	env := setupHeadless(t)
+	code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model", "-c")
+	if code != 1 || !strings.Contains(errOut, "no conversation to continue") {
+		t.Fatalf("empty continue exit=%d stderr=%q", code, errOut)
+	}
+	code, _, errOut = runHeadless(t, env.ws, "-p", "hi", "-c", "--conversation", "x")
+	if code != 2 || !strings.Contains(errOut, "mutually exclusive") {
+		t.Fatalf("mutual exclusion exit=%d stderr=%q", code, errOut)
+	}
+
+	code, out, errOut := runHeadless(t, env.ws, "-p", "first", "--model", "openai/test-model", "--output-format", "json")
+	if code != 0 {
+		t.Fatalf("first exit=%d stderr=%q", code, errOut)
+	}
+	var first daemon.TurnResult
+	if err := json.Unmarshal([]byte(out), &first); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runHeadless(t, env.ws, "--continue", "-p", "second", "--model", "openai/test-model", "--output-format", "json")
+	if code != 0 {
+		t.Fatalf("continue exit=%d stderr=%q", code, errOut)
+	}
+	var second daemon.TurnResult
+	if err := json.Unmarshal([]byte(out), &second); err != nil {
+		t.Fatal(err)
+	}
+	if second.ConversationID != first.ConversationID {
+		t.Fatalf("continue created a new conversation: %q != %q", second.ConversationID, first.ConversationID)
+	}
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	entries, err := store.ReadTranscript(first.ConversationID)
+	if err != nil || len(entries) < 4 {
+		t.Fatalf("transcript entries=%d err=%v", len(entries), err)
+	}
+}

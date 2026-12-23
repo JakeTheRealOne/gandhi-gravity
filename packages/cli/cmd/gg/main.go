@@ -7,6 +7,11 @@ import (
 	"strings"
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/agentcmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/checkpointscmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/conversationscmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/costcmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/modelscmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/servercmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/trustcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/vaultcmd"
 )
@@ -27,6 +32,21 @@ func main() {
 			os.Exit(1)
 		}
 		os.Exit(trustcmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "checkpoints":
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gg: resolve working directory: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(checkpointscmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "conversations":
+		os.Exit(conversationscmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "cost" || args[0] == "usage":
+		os.Exit(costcmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "models":
+		os.Exit(modelscmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "server":
+		os.Exit(servercmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "help" || args[0] == "-h" || args[0] == "--help":
 		printUsage(os.Stdout)
 		os.Exit(0)
@@ -49,9 +69,14 @@ func printUsage(w io.Writer) {
 
 Usage:
   gg -p <prompt> [--model <id>] [--output-format text|json] [--print-timeout <duration>] ...
+  gg server <start | status | stop | restart | run> [--addr <host:port>] [--json]
   gg vault <add <provider> | list | edit <key-id> | test [key-id] | rotate <key-id> | remove <key-id> | unlock | lock>
   gg trust <status [path] | add [path] | remove [path] | list>
+  gg models <list | add | edit <id> | sync [provider] | router>
+  gg cost [--session <id> | --today | --month] [--json]      (alias: usage)
+  gg checkpoints <list | diff <id> | restore <id> [--code-only|--chat-only] | gc>
+  gg conversations <list | clean | compact>
   gg help
 
-Run "gg vault help" or "gg trust help" for command details.`)
+Run "gg <subcommand> help" for command details.`)
 }
