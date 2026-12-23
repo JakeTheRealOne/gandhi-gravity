@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/diag"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
 )
@@ -130,6 +131,14 @@ func csrfMatches(configured, provided string) bool {
 }
 
 func (r *turnRuntime) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			diag.LogCrash("server.turn", rec)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(turnResponse{Error: "internal error"})
+		}
+	}()
 	writeErr := func(status int, msg string) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)

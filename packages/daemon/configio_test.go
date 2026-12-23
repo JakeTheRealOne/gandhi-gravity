@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -82,5 +83,23 @@ func TestReconcileConversationCost(t *testing.T) {
 	}
 	if got.InputTokens != 100 || got.OutputTokens != 20 || got.CachedTokens != 5 || got.TotalUSD != 0.0014 {
 		t.Fatalf("reconciled = %+v", got)
+	}
+}
+
+func TestSetConversationRunState(t *testing.T) {
+	store := openTestStore(t, filepath.Join(t.TempDir(), "data"), newClock())
+	defer store.Close()
+	conv, _ := store.CreateConversation(CreateConversationInput{Title: "c", Model: "auto"})
+	if err := store.SetConversationRunState(conv.ID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := store.GetConversation(conv.ID); got.RunState != "running" {
+		t.Fatalf("run_state=%q", got.RunState)
+	}
+	if err := store.SetConversationRunState("00000000-0000-4000-8000-000000000000", "idle"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing err=%v", err)
+	}
+	if err := store.SetConversationRunState(conv.ID, "bad\x00"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("bad state err=%v", err)
 	}
 }

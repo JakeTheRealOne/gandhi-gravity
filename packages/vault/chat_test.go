@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestChatOpenAICompatible(t *testing.T) {
@@ -563,5 +564,47 @@ func TestChatErrors(t *testing.T) {
 	}
 	if _, err := v.Chat(ctx, krot.KeyID, req); err != nil {
 		t.Fatalf("chat after rotate: %v", err)
+	}
+}
+
+func TestChatRetriesTransientStatuses(t *testing.T) {
+	oldDelay := chatRetryBaseDelay
+	chatRetryBaseDelay = time.Millisecond
+	defer func() { chatRetryBaseDelay = oldDelay }()
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if hits == 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer srv.Close()
+	v := newPassphraseVault(t, t.TempDir())
+	key, err := v.AddKey(AddKeyInput{Provider: "openai", Secret: "sk-retry-secret-123456", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := v.Chat(context.Background(), key.KeyID, ChatRequest{Model: "m", Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxOutputTokens: 8})
+	if err != nil || resp.Text != "recovered" || hits != 3 {
+		t.Fatalf("resp=%+v err=%v hits=%d", resp, err, hits)
+	}
+	// Exhausted retries return the provider error after 3 attempts.
+	badHits := 0
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		badHits++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer bad.Close()
+	key2, _ := v.AddKey(AddKeyInput{Provider: "openai", Secret: "sk-retry-secret-123456", BaseURL: bad.URL})
+	if _, err := v.Chat(context.Background(), key2.KeyID, ChatRequest{Model: "m", Messages: []ChatMessage{{Role: "user", Content: "hi"}}, MaxOutputTokens: 8}); err == nil || badHits != 3 {
+		t.Fatalf("exhausted err=%v hits=%d", err, badHits)
 	}
 }

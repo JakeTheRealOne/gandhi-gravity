@@ -208,10 +208,6 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			fmt.Fprintln(stderr, "gg: -p and -i/--prompt-interactive are mutually exclusive")
 			return 2
 		}
-		if strings.TrimSpace(interactivePrompt) == "" {
-			fmt.Fprintln(stderr, "gg: -i requires a prompt")
-			return 2
-		}
 		prompt = interactivePrompt
 	} else if strings.TrimSpace(prompt) == "" {
 		fmt.Fprintln(stderr, "gg: -p requires a prompt")

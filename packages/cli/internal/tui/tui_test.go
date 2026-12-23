@@ -506,3 +506,50 @@ func TestTUIDraftPersistence(t *testing.T) {
 		t.Fatalf("draft not cleared after submit")
 	}
 }
+
+func TestTUIAgentViewShortcuts(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	conv, _ := store.CreateConversation(daemon.CreateConversationInput{Title: "Old", Model: "auto"})
+	m := NewModel(Options{Cwd: t.TempDir(), Store: store, Control: NewControl("default"), NoColor: true, DraftsDir: t.TempDir()})
+	m, _ = apply(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("["), Alt: true})
+	if m.viewMode != "agentview" || len(m.conversations) != 1 {
+		t.Fatalf("agentview mode=%q convs=%d", m.viewMode, len(m.conversations))
+	}
+	// F2 rename.
+	m, _ = apply(m, tea.KeyMsg{Type: tea.KeyF2})
+	if m.projRenameID != conv.ID {
+		t.Fatalf("rename id=%q", m.projRenameID)
+	}
+	m = typeText(m, "Renamed Thread")
+	m, _ = pressKey(m, tea.KeyEnter)
+	got, _ := store.GetConversation(conv.ID)
+	if got.Title != "Renamed Thread" || !got.TitleLocked || m.projRenameID != "" {
+		t.Fatalf("renamed = %+v pending=%q", got, m.projRenameID)
+	}
+	// Ctrl+F groups by workspace/project.
+	m, _ = apply(m, tea.KeyMsg{Type: tea.KeyCtrlF})
+	if !m.groupWorkspace || !strings.Contains(m.View(), "(no project)") {
+		t.Fatalf("group=%v view=%q", m.groupWorkspace, m.View())
+	}
+	// F4 cancel then confirm delete.
+	m, _ = apply(m, tea.Msg(nil))
+	m, _ = apply(m, tea.KeyMsg{Type: tea.KeyF4})
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
+	m = next.(Model)
+	if m.projDeleteID != "" || len(m.conversations) != 1 {
+		t.Fatal("delete cancel failed")
+	}
+	m, _ = apply(m, tea.KeyMsg{Type: tea.KeyF4})
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	m = next.(Model)
+	if m.projDeleteID != "" || len(m.conversations) != 0 {
+		t.Fatalf("delete failed: pending=%q convs=%d", m.projDeleteID, len(m.conversations))
+	}
+}

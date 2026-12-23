@@ -780,6 +780,38 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Remaining from plan (Slice 4+):** provider proxy env tests/docs + retry/backoff, ACP write-error/backpressure, TUI PTY harness/crash logs, portable RAM/VRAM probing, `/resume` shortcuts, full-screen agentview, sandbox CI live verification, UI B1+.
 
+### Slice 4 — Provider Retries & ACP Hardening (2026-12-24, working tree)
+
+**Shipped:**
+* `packages/vault/chat.go`, `chat_openai.go`, `chat_anthropic.go` — `doChatRequest`: bounded retries (3 attempts) on 429/502/503/504 with exponential backoff (`chatRetryBaseDelay`, 200ms default), capped `Retry-After` (≤2s), request body replay via `GetBody`, context-aware waits; network errors are not retried (non-idempotent POST assumption). Proxy env note: default `http.Client` transport (`http.DefaultTransport`) already honors `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`; custom injected clients own their transport policy.
+* `packages/cli/internal/acpcmd/acp.go` — 4 MiB max NDJSON message size (`maxACPMessageBytes`), bounded concurrent request handlers (32-slot semaphore with 5s busy timeout), write-error detection via `failed` flag (subsequent sends suppressed, Run exits 1), `WaitGroup` waits for handlers after EOF/cancel; `session/cancel` unchanged.
+* Tests: `vault/chat_test.go` `TestChatRetriesTransientStatuses` (429→503→200 success and exhausted 3 attempts error); `acpcmd/acp_test.go` `TestACPOversizedMessageRejected` (oversized line exits 1).
+
+**Verification:** `gofmt` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for vault/acpcmd/daemon.
+
+**Remaining from plan (not done in this turn):** Slice 5 (TUI PTY harness, structured local crash logs across surfaces, `/resume` Ctrl+F/F2/F4 shortcuts, project/shared permission editing, full-screen live `gg agentview`), explicit proxy env tests/docs, portable RAM/VRAM probing/local pull/serve, hosted macOS/Linux sandbox live verification, CLI MVP gate checklist, and UI MVP B1–B5.
+
+### Slice 5 — TUI Markdown/Safe Rendering, Resume Shortcuts, Permission Scopes, Run State, Full Agent View, Crash Logs, PTY Test (2026-12-24, working tree)
+
+**Shipped:**
+* `packages/cli/internal/tui/markdown.go` — `renderMarkdown`: headings/bullets/quotes simplified, fenced code wrapped/indented, inline code backticks removed, HTML tags stripped, links rendered as `label (url)` only for http/https/mailto/relative (javascript/data blocked), all lines sanitized; integrated into assistant turn output and muted styling for code lines. Tests cover unsafe markdown/escape stripping/wrapping.
+* `packages/cli/internal/tui/tui.go` — Agent View keys `F2` inline rename (locks title), `F4` delete with y/n confirm, `Ctrl+F` workspace/project grouping; keybindings actions `resume.rename`/`resume.delete`/`resume.group`; panic recover paths now write crash logs; `Options.Input/Output` allow injected TUI IO for PTY tests.
+* `packages/cli/internal/slashcmd/slash.go` — `/permissions [global|project|shared] allow|ask|deny|remove <rule>` writes scoped files via `daemon.UpdateJSONFile` (workspace trust warning for project/shared); tests for project/shared add/remove and invalid scope.
+* `packages/daemon/store.go` — `SetConversationRunState`; `Agent.RunTurn` marks conversation `running` and resets `idle` via defer (including pause/error paths); tests.
+* `packages/cli/internal/agentviewcmd` — full-screen Bubble Tea Agent View when TTY (1s live poll, status `running`/`needs-you`, Up/Down, Enter launches `gg -i "" --conversation <id>` via `tea.ExecProcess`, F2/F4/Ctrl+F, Esc/q quit); `--plain`/non-TTY/`--json` keep headless behavior. Agentcmd now allows empty `-i ""` to open a conversation interactively without an initial prompt.
+* `packages/cli/internal/diag` — structured redacted JSON-line crash log (`GG_CRASH_LOG` override or `~/.gandhi-gravity/cli/crash.log`, 0600, timestamp/component/panic/stack, sk-/Bearer redaction); wired into TUI Update/View recover, ACP request handler recover, server `/v1/turn` recover; test verifies redaction/appending.
+* `packages/cli/internal/tui/pty_unix_test.go` — Unix-only PTY smoke test using `github.com/creack/pty` (test-only dependency; start TUI, type prompt, see rendered Markdown output, Ctrl+D exit); owned driver output in `Options.Input/Output`. Compile-checked for linux/amd64; skipped on Windows. CI cross-builds pass.
+* `go.mod` — added `github.com/creack/pty v1.1.24` to CLI module for Unix test builds.
+
+**Decisions:**
+* Agent View Enter launches the real TUI on the shared store (approved choice); live in-turn updates come from polled `run_state`/transcript, not streaming.
+* LiteRT artifacts/OS RAM/VRAM probes intentionally excluded per user decision; `gg local` remains status/discover only.
+* Crash logs are local-only and contain no telemetry; secrets are pattern-redacted (sk-/Bearer).
+
+**Remaining (tracked in STATUS):** explicit proxy-env test/docs, automated Windows ConPTY test (manual checklist instead), formal `tests/e2e` CLI MVP suite + full live gate recording, UI MVP B1–B5, hosted Unix sandbox live verification.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes across CLI/daemon; Linux test binary for PTY smoke compiles; linux/amd64 + darwin/arm64 cross-builds pass.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)

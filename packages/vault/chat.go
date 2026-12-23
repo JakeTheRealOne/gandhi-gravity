@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -129,6 +130,58 @@ func (v *Vault) Chat(ctx context.Context, keyID string, req ChatRequest) (ChatRe
 		return chatAnthropic(ctx, client, e, req)
 	default:
 		return ChatResponse{}, fmt.Errorf("%w: %q", ErrUnsupportedAdapter, e.Provider)
+	}
+}
+
+var chatRetryBaseDelay = 200 * time.Millisecond
+
+func retryableChatStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+// doChatRequest retries transient provider responses (429/502/503/504) a
+// bounded number of times, replaying the request body and honoring Retry-After
+// (capped at 2s). Network errors are not retried because POST chat calls are
+// not assumed idempotent.
+func doChatRequest(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+	const maxAttempts = 3
+	for attempt := 0; ; attempt++ {
+		cloned := req.Clone(ctx)
+		if req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			cloned.Body = body
+		}
+		resp, err := client.Do(cloned)
+		if err != nil {
+			return nil, err
+		}
+		if attempt >= maxAttempts-1 || !retryableChatStatus(resp.StatusCode) {
+			return resp, nil
+		}
+		delay := chatRetryBaseDelay << attempt
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, perr := strconv.Atoi(ra); perr == nil && secs >= 0 {
+				if d := time.Duration(secs) * time.Second; d < 2*time.Second {
+					delay = d
+				} else {
+					delay = 2 * time.Second
+				}
+			}
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
 	}
 }
 

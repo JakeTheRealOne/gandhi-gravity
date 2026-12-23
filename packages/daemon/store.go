@@ -727,6 +727,31 @@ func (s *Store) UpdateConversationContextCeiling(conversationID string, ceiling 
 	return s.GetConversation(id)
 }
 
+// SetConversationRunState updates the conversation's run_state (e.g. running/idle).
+func (s *Store) SetConversationRunState(conversationID, state string) error {
+	id, err := normalizeID(conversationID, "conversation")
+	if err != nil {
+		return err
+	}
+	state = strings.TrimSpace(state)
+	if state == "" || len(state) > 32 || hasControlChars(state) {
+		return fmt.Errorf("%w: invalid run state", ErrInvalidInput)
+	}
+	now := s.now().UTC()
+	res, err := s.db.Exec(`UPDATE conversations SET run_state = ?, updated_at = ?, update_time = ? WHERE id = ?`, state, now.UnixNano(), now.UnixNano(), id)
+	if err != nil {
+		return fmt.Errorf("daemon: set run state: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // UpdateConversationSummary stores the latest compaction summary in the
 // conversation's state.summary and bumps update_time.
 func (s *Store) UpdateConversationSummary(conversationID, summary string) error {

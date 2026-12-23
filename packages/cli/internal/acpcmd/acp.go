@@ -14,10 +14,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/diag"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
 )
+
+const maxACPMessageBytes = 4 << 20
 
 const usageText = `Usage: gg acp
 
@@ -68,9 +72,15 @@ type server struct {
 	pending  map[string]chan *rpcMessage
 	sessMu   sync.Mutex
 	sessions map[string]*sessionState
+	wg       sync.WaitGroup
+	sem      chan struct{}
+	failed   atomic.Bool
 }
 
 func (s *server) send(v any) {
+	if s.failed.Load() {
+		return
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		fmt.Fprintf(s.stderr, "gg acp: marshal: %v\n", err)
@@ -78,7 +88,10 @@ func (s *server) send(v any) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, _ = s.stdout.Write(append(data, '\n'))
+	if _, err := s.stdout.Write(append(data, '\n')); err != nil {
+		s.failed.Store(true)
+		fmt.Fprintf(s.stderr, "gg acp: write failed: %v\n", err)
+	}
 }
 
 func (s *server) sendResult(id json.RawMessage, result any) {
@@ -133,7 +146,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 	}()
 	scanner := bufio.NewScanner(stdin)
-	scanner.Buffer(make([]byte, 64*1024), 16<<20)
+	scanner.Buffer(make([]byte, 64*1024), maxACPMessageBytes)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -148,13 +161,39 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			s.routeResponse(&msg)
 			continue
 		}
-		go s.handleRequest(&msg)
+		select {
+		case s.sem <- struct{}{}:
+		case <-time.After(5 * time.Second):
+			s.sendError(msg.ID, -32000, "server busy")
+			continue
+		}
+		cp := msg
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer func() { <-s.sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					diag.LogCrash("acp", r)
+					if len(cp.ID) > 0 {
+						s.sendError(cp.ID, -32603, "internal error")
+					}
+				}
+			}()
+			s.handleRequest(&cp)
+		}()
 	}
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintf(stderr, "gg acp: read: %v\n", err)
+		s.cancelAll()
+		s.wg.Wait()
 		return 1
 	}
 	s.cancelAll()
+	s.wg.Wait()
+	if s.failed.Load() {
+		return 1
+	}
 	return 0
 }
 
@@ -206,6 +245,7 @@ func setupServer(cwd string, stdout, stderr io.Writer) (*server, []func() error,
 		cwd: cwd, stdout: stdout, stderr: stderr, store: store, registry: reg, chat: v,
 		compaction: compaction, spendCaps: settings.SpendCaps, localMax: settings.LocalMaxConcurrency,
 		pending: map[string]chan *rpcMessage{}, sessions: map[string]*sessionState{},
+		sem: make(chan struct{}, 32),
 	}
 	prov, err := daemon.OpenProvenance(daemon.ProvenanceOptions{})
 	if err != nil {

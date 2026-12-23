@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattn/go-runewidth"
 
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/diag"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/slashcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 )
@@ -134,6 +136,8 @@ type Options struct {
 	NoColor         bool
 	KeybindingsPath string
 	DraftsDir       string
+	Input           io.Reader
+	Output          io.Writer
 	SetMode         func(mode string)
 	ListCheckpoints func() ([]daemon.Checkpoint, error)
 	Rewind          func(ctx context.Context, checkpointID, mode string) (string, error)
@@ -174,6 +178,12 @@ type Model struct {
 	keyMode        string
 	keyTraj        string
 	keyAgentView   string
+	keyRename      string
+	keyDelete      string
+	keyGroup       string
+	projRenameID   string
+	projDeleteID   string
+	groupWorkspace bool
 }
 
 type rewindDoneMsg struct {
@@ -188,6 +198,7 @@ func NewModel(opts Options) Model {
 		color:   !opts.NoColor && os.Getenv("NO_COLOR") == "",
 		keyExit: "ctrl+d", keyCancel: "ctrl+c", keyEscape: "esc", keyEnter: "enter",
 		keyMode: "shift+tab", keyTraj: "ctrl+o", keyAgentView: "alt+[",
+		keyRename: "f2", keyDelete: "f4", keyGroup: "ctrl+f",
 	}
 	if m.mode == "" {
 		m.mode = "default"
@@ -324,6 +335,9 @@ func (m *Model) loadKeybindings() {
 	set(&m.keyMode, "mode.cycle", "nextMode")
 	set(&m.keyTraj, "trajectory", "toggleTrajectory")
 	set(&m.keyAgentView, "agentView", "agent.view")
+	set(&m.keyRename, "resume.rename", "rename")
+	set(&m.keyDelete, "resume.delete", "delete")
+	set(&m.keyGroup, "resume.group", "group")
 }
 
 func (m *Model) loadTranscript() {
@@ -443,6 +457,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) safeUpdate(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 	defer func() {
 		if r := recover(); r != nil {
+			diag.LogCrash("tui.update", r)
 			m.lines = append(m.lines, fmt.Sprintf("error: TUI recovered from panic: %v", r))
 			next, cmd = m, nil
 		}
@@ -475,6 +490,7 @@ func (m *Model) shutdown() {
 func (m Model) View() (out string) {
 	defer func() {
 		if r := recover(); r != nil {
+			diag.LogCrash("tui.view", r)
 			out = fmt.Sprintf("Gandhi Gravity — TUI error: %v\n", r)
 		}
 	}()
@@ -524,7 +540,7 @@ func (m Model) rawUpdate(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lines = append(m.lines, "error: "+msg.Err.Error())
 		} else {
 			if msg.Result.Text != "" {
-				m.lines = append(m.lines, msg.Result.Text)
+				m.lines = append(m.lines, renderMarkdown(msg.Result.Text, m.width)...)
 			}
 			badge := msg.Result.Attribution
 			if badge == "" {
@@ -616,6 +632,60 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handlePickerKey(msg)
 	}
 	if m.viewMode == "agentview" {
+		if m.projRenameID != "" {
+			switch msg.Type {
+			case tea.KeyEsc:
+				m.projRenameID = ""
+				m.input = ""
+				m.lines = append(m.lines, "— rename cancelled —")
+			case tea.KeyBackspace:
+				if m.input != "" {
+					r := []rune(m.input)
+					m.input = string(r[:len(r)-1])
+				}
+			case tea.KeyRunes:
+				m.input += string(msg.Runes)
+			case tea.KeySpace:
+				m.input += " "
+			case tea.KeyEnter:
+				title := strings.TrimSpace(m.input)
+				m.input = ""
+				id := m.projRenameID
+				m.projRenameID = ""
+				if title != "" && m.opts.Store != nil {
+					if _, err := m.opts.Store.UpdateConversation(id, daemon.UpdateAnnotations{Title: &title}); err != nil {
+						m.lines = append(m.lines, "error: "+err.Error())
+					} else {
+						m.lines = append(m.lines, "— renamed conversation to "+title+" —")
+					}
+				}
+				m.reloadAgentView()
+			}
+			return m, nil
+		}
+		if m.projDeleteID != "" {
+			switch {
+			case key == "y" || key == "Y" || key == "enter":
+				id := m.projDeleteID
+				m.projDeleteID = ""
+				if m.opts.Store != nil {
+					if err := m.opts.Store.DeleteConversation(id); err != nil {
+						m.lines = append(m.lines, "error: "+err.Error())
+					} else {
+						m.lines = append(m.lines, "— deleted conversation —")
+					}
+				}
+				m.reloadAgentView()
+				if m.convID == id {
+					m.convID = ""
+					m.convTitle = ""
+				}
+			default:
+				m.projDeleteID = ""
+				m.lines = append(m.lines, "— delete cancelled —")
+			}
+			return m, nil
+		}
 		switch key {
 		case "up", "k":
 			if m.viewSel > 0 {
@@ -625,14 +695,26 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.viewSel < len(m.conversations)-1 {
 				m.viewSel++
 			}
+		case m.keyGroup:
+			m.groupWorkspace = !m.groupWorkspace
+		case m.keyRename:
+			if m.viewSel < len(m.conversations) {
+				m.projRenameID = m.conversations[m.viewSel].ID
+				m.input = ""
+			}
+		case m.keyDelete:
+			if m.viewSel < len(m.conversations) {
+				m.projDeleteID = m.conversations[m.viewSel].ID
+			}
 		case "enter":
 			if m.viewSel < len(m.conversations) {
 				m.convID = m.conversations[m.viewSel].ID
 				m.lines = nil
+				m.syncConvTitle()
 				m.loadTranscript()
 				m.viewMode = "chat"
 			}
-		case "esc", "alt+[", "alt+]":
+		case "esc", m.keyAgentView, "alt+]":
 			m.viewMode = "chat"
 		}
 		return m, nil
@@ -729,15 +811,27 @@ func (m *Model) cycleMode() {
 	m.lines = append(m.lines, "— mode: "+next+" —")
 }
 
+func (m *Model) reloadAgentView() {
+	if m.opts.Store == nil {
+		return
+	}
+	if out, err := m.opts.Store.ListConversations(daemon.ListConversationsInput{PageSize: 20}); err == nil {
+		m.conversations = out.Conversations
+		if m.viewSel >= len(m.conversations) {
+			m.viewSel = len(m.conversations) - 1
+			if m.viewSel < 0 {
+				m.viewSel = 0
+			}
+		}
+	}
+}
+
 func (m *Model) openAgentView() {
 	m.viewMode = "agentview"
 	m.viewSel = 0
-	m.conversations = nil
-	if m.opts.Store != nil {
-		if out, err := m.opts.Store.ListConversations(daemon.ListConversationsInput{PageSize: 20}); err == nil {
-			m.conversations = out.Conversations
-		}
-	}
+	m.pendingApprove = nil
+	m.pickerKind = ""
+	m.reloadAgentView()
 }
 
 func (m Model) submit(text string) (tea.Model, tea.Cmd) {
@@ -1023,6 +1117,8 @@ func (m Model) styleLine(line string) string {
 		return ansiWarning + line + ansiReset
 	case strings.HasPrefix(line, "↺") || strings.HasPrefix(line, "⇣"):
 		return ansiViolet + line + ansiReset
+	case strings.HasPrefix(line, "  │") || strings.HasPrefix(line, "  ┌") || strings.HasPrefix(line, "  └"):
+		return ansiMuted + line + ansiReset
 	case strings.HasPrefix(line, "→") || strings.HasPrefix(line, "←") || strings.HasPrefix(line, "·") || strings.HasPrefix(line, "—") || strings.HasPrefix(line, "[role]") || strings.HasPrefix(line, "["):
 		return ansiMuted + line + ansiReset
 	case strings.Contains(line, "| $"):
@@ -1087,7 +1183,32 @@ func (m Model) rawView() string {
 		if len(m.conversations) == 0 {
 			b.WriteString(m.paint(ansiMuted, "No conversations yet.") + "\n")
 		}
+		if m.projRenameID != "" {
+			b.WriteString("\n" + m.paint(ansiAccent, "Rename: ") + m.input + "▌  (Enter save · Esc cancel)\n")
+			return b.String()
+		}
+		if m.projDeleteID != "" {
+			title := ""
+			for _, c := range m.conversations {
+				if c.ID == m.projDeleteID {
+					title = c.Title
+				}
+			}
+			b.WriteString("\n" + m.paint(ansiError, "Delete conversation ") + sanitizeTerminal(title) + "? [y] yes  [n] cancel\n")
+			return b.String()
+		}
+		lastGroup := "\x00"
 		for i, c := range m.conversations {
+			if m.groupWorkspace {
+				group := c.ProjectID
+				if group == "" {
+					group = "(no project)"
+				}
+				if group != lastGroup {
+					b.WriteString(m.paint(ansiViolet, "  ▸ "+sanitizeTerminal(group)) + "\n")
+					lastGroup = group
+				}
+			}
 			prefix := "  "
 			line := fmt.Sprintf("%s%s  %s  %s  %s", prefix, c.ID, c.Title, c.Model, c.UpdatedAt.Format(time.RFC3339))
 			line = truncateDisplay(sanitizeTerminal(line), m.width)
@@ -1108,7 +1229,7 @@ func (m Model) rawView() string {
 			}
 			b.WriteString(m.paint(ansiFg, line) + "\n")
 		}
-		b.WriteString("\n" + m.paint(ansiMuted, truncateDisplay("↑/↓ Select · Enter Open · Esc Back", m.width)) + "\n")
+		b.WriteString("\n" + m.paint(ansiMuted, truncateDisplay("↑/↓ Select · Enter Open · F2 Rename · F4 Delete · Ctrl+F Group · Esc Back", m.width)) + "\n")
 		return b.String()
 	}
 	var b strings.Builder
@@ -1172,12 +1293,17 @@ func (m Model) rawView() string {
 // Run starts the Bubble Tea program for the given session options.
 func Run(opts Options) error {
 	m := NewModel(opts)
-	var prog *tea.Program
+	var teaOpts []tea.ProgramOption
 	if opts.AltScreen {
-		prog = tea.NewProgram(m, tea.WithAltScreen())
-	} else {
-		prog = tea.NewProgram(m)
+		teaOpts = append(teaOpts, tea.WithAltScreen())
 	}
+	if opts.Input != nil {
+		teaOpts = append(teaOpts, tea.WithInput(opts.Input))
+	}
+	if opts.Output != nil {
+		teaOpts = append(teaOpts, tea.WithOutput(opts.Output))
+	}
+	prog := tea.NewProgram(m, teaOpts...)
 	if opts.Control != nil {
 		opts.Control.SetEmitter(prog.Send)
 	}

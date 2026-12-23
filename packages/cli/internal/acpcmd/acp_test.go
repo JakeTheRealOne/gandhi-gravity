@@ -304,3 +304,29 @@ func TestACPProtocolFlow(t *testing.T) {
 		t.Fatal("Run did not exit on EOF")
 	}
 }
+
+func TestACPOversizedMessageRejected(t *testing.T) {
+	env := setupACP(t)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan int, 1)
+	go func() {
+		done <- Run(nil, env.ws, inR, outW, io.Discard)
+		_ = outW.Close()
+	}()
+	go func() {
+		_, _ = io.Copy(io.Discard, outR)
+	}()
+	go func() {
+		_, _ = inW.Write([]byte(strings.Repeat("x", maxACPMessageBytes+10) + "\n"))
+		_ = inW.Close()
+	}()
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("oversized input exit=%d want 1", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for oversized message rejection")
+	}
+}

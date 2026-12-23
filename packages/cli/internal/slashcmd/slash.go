@@ -506,16 +506,40 @@ func runCostCap(env Env, args []string) int {
 	return 0
 }
 
+func settingsPathForScope(scope, cwd string) (string, error) {
+	switch scope {
+	case "", "global":
+		return cliSettingsPath()
+	case "project":
+		return filepath.Join(cwd, ".agents", "settings.json"), nil
+	case "shared":
+		return filepath.Join(cwd, ".agents", "shared-settings.json"), nil
+	}
+	return "", fmt.Errorf("unknown permission scope %q (want global, project, or shared)", scope)
+}
+
 func runPermissionsEdit(env Env, args []string) int {
-	path, err := cliSettingsPath()
+	scope := "global"
+	if len(args) > 0 {
+		switch strings.ToLower(args[0]) {
+		case "global", "project", "shared":
+			scope = strings.ToLower(args[0])
+			args = args[1:]
+		}
+	}
+	if len(args) == 0 {
+		fmt.Fprintln(env.Stderr, "slash /permissions: usage: /permissions [global|project|shared] [allow|ask|deny <rule>] | ... remove <rule>")
+		return 2
+	}
+	path, err := settingsPathForScope(scope, env.Cwd)
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "slash /permissions: %v\n", err)
-		return 1
+		return 2
 	}
 	action := strings.ToLower(args[0])
 	if action == "remove" {
 		if len(args) < 2 || strings.TrimSpace(strings.Join(args[1:], " ")) == "" {
-			fmt.Fprintln(env.Stderr, "slash /permissions: usage: /permissions remove <rule>")
+			fmt.Fprintf(env.Stderr, "slash /permissions: usage: /permissions [%s] remove <rule>\n", scope)
 			return 2
 		}
 		rule := strings.TrimSpace(strings.Join(args[1:], " "))
@@ -547,22 +571,22 @@ func runPermissionsEdit(env Env, args []string) int {
 			return nil
 		})
 		if errors.Is(err, errSlashRuleNotFound) {
-			fmt.Fprintf(env.Stderr, "slash /permissions: rule %q not found in global settings\n", rule)
+			fmt.Fprintf(env.Stderr, "slash /permissions: rule %q not found in %s settings\n", rule, scope)
 			return 1
 		}
 		if err != nil {
 			fmt.Fprintf(env.Stderr, "slash /permissions: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(env.Stdout, "Removed global rule %s\n", rule)
+		fmt.Fprintf(env.Stdout, "Removed %s rule %s\n", scope, rule)
 		return 0
 	}
 	if action != "allow" && action != "ask" && action != "deny" {
-		fmt.Fprintln(env.Stderr, "slash /permissions: usage: /permissions [allow|ask|deny <rule>] | /permissions remove <rule>")
+		fmt.Fprintln(env.Stderr, "slash /permissions: usage: /permissions [global|project|shared] [allow|ask|deny <rule>] | ... remove <rule>")
 		return 2
 	}
 	if len(args) < 2 {
-		fmt.Fprintf(env.Stderr, "slash /permissions: usage: /permissions %s <rule>\n", action)
+		fmt.Fprintf(env.Stderr, "slash /permissions: usage: /permissions [%s] %s <rule>\n", scope, action)
 		return 2
 	}
 	rule := strings.TrimSpace(strings.Join(args[1:], " "))
@@ -595,7 +619,11 @@ func runPermissionsEdit(env Env, args []string) int {
 		fmt.Fprintf(env.Stderr, "slash /permissions: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(env.Stdout, "Global rule %s(%s)\n", action, rule)
+	if scope != "global" {
+		fmt.Fprintf(env.Stdout, "%s rule %s(%s) (workspace rules apply only when the workspace is trusted)\n", strings.Title(scope), action, rule)
+	} else {
+		fmt.Fprintf(env.Stdout, "Global rule %s(%s)\n", action, rule)
+	}
 	return 0
 }
 

@@ -128,7 +128,7 @@ func chatOpenAI(ctx context.Context, client *http.Client, e entry, req ChatReque
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
 
-	resp, err := client.Do(httpReq)
+	resp, err := doChatRequest(ctx, client, httpReq)
 	if err != nil {
 		return ChatResponse{}, fmt.Errorf("vault: provider request failed: %s", sanitizeRequestError(err))
 	}

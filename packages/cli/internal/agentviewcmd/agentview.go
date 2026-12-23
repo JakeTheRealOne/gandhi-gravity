@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"golang.org/x/term"
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 )
@@ -18,6 +22,7 @@ const usageText = `Usage: gg agentview [search] [--needs-you] [--json]
   search        Filter by conversation id, title, or model (case-insensitive).
   --needs-you   Only conversations whose latest transcript entry is a user prompt.
   --json        Machine-readable output.
+  --plain       Force the headless table even in a terminal (default in a TTY is the full-screen Agent View).
 `
 
 type item struct {
@@ -32,6 +37,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	_ = stdin
 	needsYou := false
 	asJSON := false
+	plain := false
 	var searchParts []string
 	for _, a := range args {
 		switch a {
@@ -42,6 +48,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			needsYou = true
 		case "--json":
 			asJSON = true
+		case "--plain":
+			plain = true
 		default:
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(stderr, "gg agentview: unknown flag %q\n\n%s", a, usageText)
@@ -81,6 +89,16 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			UpdatedAt: c.UpdatedAt.Format(time.RFC3339), NeedsYou: needs,
 		})
 	}
+	if !plain && !asJSON && isTTY(stdin, stdout) {
+		cwd, _ := os.Getwd()
+		vm := newViewModel(store, cwd, needsYou, search)
+		p := tea.NewProgram(vm, tea.WithAltScreen())
+		if _, err := p.Run(); err != nil {
+			fmt.Fprintf(stderr, "gg agentview: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 	if asJSON {
 		if items == nil {
 			items = []item{}
@@ -105,4 +123,13 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s %s  %-40s  %-22s  %s\n", mark, it.ID, it.Title, it.Model, it.UpdatedAt)
 	}
 	return 0
+}
+
+func isTTY(stdin io.Reader, stdout io.Writer) bool {
+	inF, ok1 := stdin.(*os.File)
+	outF, ok2 := stdout.(*os.File)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return term.IsTerminal(int(inF.Fd())) && term.IsTerminal(int(outF.Fd()))
 }

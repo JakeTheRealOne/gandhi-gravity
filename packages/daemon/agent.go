@@ -278,6 +278,8 @@ func (a *Agent) runTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 		}
 		convID = conv.ID
 	}
+	_ = a.store.SetConversationRunState(convID, "running")
+	defer func() { _ = a.store.SetConversationRunState(convID, "idle") }()
 	res := TurnResult{
 		ConversationID: convID,
 		ModelID:        profile.ID,

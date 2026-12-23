@@ -283,3 +283,28 @@ func FuzzParseSlash(f *testing.F) {
 		_ = args
 	})
 }
+
+func TestSlashPermissionsScopes(t *testing.T) {
+	env, _ := setupSlash(t)
+	if code, out, _ := runSlash(t, env, "/permissions project allow command(echo p)"); code != 0 || !strings.Contains(out, "Project rule") {
+		t.Fatalf("project add code=%d out=%q", code, out)
+	}
+	projFile := filepath.Join(env.Cwd, ".agents", "settings.json")
+	raw, err := os.ReadFile(projFile)
+	if err != nil || !strings.Contains(string(raw), "command(echo p)") {
+		t.Fatalf("project file=%s err=%v", raw, err)
+	}
+	if code, _, _ := runSlash(t, env, "/permissions shared deny read_file(secret.txt)"); code != 0 {
+		t.Fatalf("shared add code=%d", code)
+	}
+	sharedFile := filepath.Join(env.Cwd, ".agents", "shared-settings.json")
+	if raw, err := os.ReadFile(sharedFile); err != nil || !strings.Contains(string(raw), "read_file(secret.txt)") {
+		t.Fatalf("shared file=%s err=%v", raw, err)
+	}
+	if code, out, _ := runSlash(t, env, "/permissions project remove command(echo p)"); code != 0 || !strings.Contains(out, "Removed project rule") {
+		t.Fatalf("project remove code=%d out=%q", code, out)
+	}
+	if code, _, _ := runSlash(t, env, "/permissions bogus allow x"); code != 2 {
+		t.Fatalf("bad scope code=%d", code)
+	}
+}

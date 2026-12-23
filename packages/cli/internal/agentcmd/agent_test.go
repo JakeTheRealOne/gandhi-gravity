@@ -1025,9 +1025,6 @@ func TestHeadlessInteractiveFlagValidation(t *testing.T) {
 	if code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "-i", "hello"); code != 2 || !strings.Contains(errOut, "mutually exclusive") {
 		t.Fatalf("-p/-i conflict exit=%d stderr=%q", code, errOut)
 	}
-	if code, _, errOut := runHeadless(t, env.ws, "-i", ""); code != 2 || !strings.Contains(errOut, "-i requires a prompt") {
-		t.Fatalf("-i empty exit=%d stderr=%q", code, errOut)
-	}
 }
 
 func TestHeadlessInputFormatJSON(t *testing.T) {
