@@ -3,6 +3,7 @@ package agentcmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -51,7 +53,7 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --add-dir <path>                Mount an additional directory into the workspace boundary (repeatable).
   --log-file <path>               Append a run summary line to this log file.
   --no-server                     Force the embedded standalone process (default; accepted).
-  --server                        Attach to gg server (not implemented yet).
+  --server                        Attach to gg server (turn runs in the server workspace).
   --json-schema <schema>          Require the model reply to be JSON matching this schema.
   --disable-slash-commands        Pass leading "/" prompts literally (disable the slash command runtime).
   --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
@@ -238,8 +240,8 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "gg: --server and --no-server are mutually exclusive")
 		return 2
 	}
-	if serverFlag {
-		fmt.Fprintln(stderr, "gg: --server (attach to gg server) is not implemented yet")
+	if serverFlag && interactiveMode {
+		fmt.Fprintln(stderr, "gg: --server cannot be combined with -i/--prompt-interactive yet")
 		return 2
 	}
 	if strings.TrimSpace(agentName) != "" && !validAgentName(agentName) {
@@ -372,6 +374,36 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	if err != nil {
 		return fail(stderr, err)
 	}
+	if serverFlag {
+		if !disableSlash {
+			if cmdName, cmdArgs, ok := slashcmd.Parse(prompt); ok {
+				switch {
+				case cmdName == "plan" && len(cmdArgs) > 0:
+					prompt = strings.Join(cmdArgs, " ")
+					mode = "plan"
+				case cmdName == "model" && len(cmdArgs) >= 2 && cmdArgs[0] != "router":
+					if _, err := registry.Get(cmdArgs[0]); err != nil {
+						fmt.Fprintf(stderr, "gg: /model: %v\n", err)
+						return 1
+					}
+					model = cmdArgs[0]
+					prompt = strings.Join(cmdArgs[1:], " ")
+				default:
+					fmt.Fprintln(stderr, "gg: --server supports model turns; run other slash commands locally without --server")
+					return 2
+				}
+			}
+		}
+		res, err := callServerTurn(cwd, serverTurnPayload{
+			Workspace: cwd, ConversationID: conversation, ProjectID: boundProjectID,
+			Prompt: prompt, Model: model, Mode: mode, Offline: offline,
+			Sandbox: sandboxEnabled, SkipPermissions: skipPermissions,
+		}, timeout)
+		if err != nil {
+			return fail(stderr, err)
+		}
+		return writeTurnOutput(res, outputFormat, false, "", stdout, stderr)
+	}
 	v, err := vault.New(vault.Options{})
 	if err != nil {
 		return fail(stderr, err)
@@ -436,7 +468,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	var sandbox *daemon.Sandbox
 	sandboxKind := ""
 	if sandboxEnabled {
-		sandbox, err = daemon.NewSandbox(daemon.SandboxOptions{Workspace: cwd})
+		sandbox, err = daemon.NewSandbox(daemon.SandboxOptions{Workspace: cwd, ExtraDirs: extraRoots})
 		if err != nil {
 			return fail(stderr, err)
 		}
@@ -501,7 +533,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			return false, nil
 		}
 	}
-	serverEnv := loadServerEnv()
+	var serverEnv map[string]string
+	if !sandboxEnabled {
+		serverEnv = loadServerEnv()
+	}
 	var provenance *daemon.ProvenanceStore
 	if settings.AgentBlame.BlameEnabled() {
 		provenance, err = daemon.OpenProvenance(daemon.ProvenanceOptions{})
@@ -660,6 +695,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintf(stderr, "gg: log-file: %v\n", logErr)
 	}
 
+	return writeTurnOutput(res, outputFormat, restricted, sandboxKind, stdout, stderr)
+}
+
+func writeTurnOutput(res daemon.TurnResult, outputFormat string, restricted bool, sandboxKind string, stdout, stderr io.Writer) int {
 	if outputFormat == "stream-json" {
 		initEvent := map[string]any{"type": "system", "subtype": "init", "conversationId": res.ConversationID, "model": res.ModelID, "provider": res.Provider, "auto": res.Auto}
 		if restricted {
@@ -1023,6 +1062,72 @@ func appendRunLog(logFile, cwd string, res *daemon.TurnResult, runErr error) err
 	}
 	_, err = fmt.Fprintf(f, "%s OK model=%s conversation=%s cost=%.6f tokens=%d/%d\n", ts, res.ModelID, res.ConversationID, res.CostUSD, res.Usage.InputTokens, res.Usage.OutputTokens)
 	return err
+}
+
+type serverTurnPayload struct {
+	Workspace       string `json:"workspace,omitempty"`
+	ConversationID  string `json:"conversationId,omitempty"`
+	ProjectID       string `json:"projectId,omitempty"`
+	Prompt          string `json:"prompt"`
+	Model           string `json:"model,omitempty"`
+	Mode            string `json:"mode,omitempty"`
+	Offline         bool   `json:"offline,omitempty"`
+	Sandbox         bool   `json:"sandbox,omitempty"`
+	SkipPermissions bool   `json:"skipPermissions,omitempty"`
+}
+
+func callServerTurn(cwd string, payload serverTurnPayload, timeout time.Duration) (daemon.TurnResult, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return daemon.TurnResult{}, err
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".gandhi-gravity", "cli", "daemon", "server.json"))
+	if err != nil {
+		return daemon.TurnResult{}, fmt.Errorf("gg server is not running (start with: gg server start): %w", err)
+	}
+	var st struct {
+		Address   string `json:"address"`
+		CSRFToken string `json:"csrfToken"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil || strings.TrimSpace(st.Address) == "" || st.CSRFToken == "" {
+		return daemon.TurnResult{}, errors.New("gg server state is invalid; restart with: gg server restart")
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return daemon.TurnResult{}, err
+	}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+st.Address+"/v1/turn", bytes.NewReader(body))
+	if err != nil {
+		return daemon.TurnResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Gandhi-CSRF-Token", st.CSRFToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return daemon.TurnResult{}, fmt.Errorf("gg server request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Result *daemon.TurnResult `json:"result,omitempty"`
+		Error  string             `json:"error,omitempty"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&out); err != nil {
+		return daemon.TurnResult{}, fmt.Errorf("gg server returned invalid response (HTTP %d): %w", resp.StatusCode, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || out.Result == nil {
+		msg := out.Error
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return daemon.TurnResult{}, fmt.Errorf("gg server: %s", msg)
+	}
+	return *out.Result, nil
 }
 
 func fail(stderr io.Writer, err error) int {

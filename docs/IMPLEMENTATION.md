@@ -730,6 +730,40 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes across all CLI/daemon packages.
 
+### Slice 1 — Daemon Turn Endpoint, `--server` Attach, Sandbox API Isolation (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/cli/internal/servercmd/turn.go` + `server.go` — `POST /v1/turn` on the loopback `gg server` mux alongside `ConversationService`: requires `X-Gandhi-CSRF-Token` (constant-time SHA-256 compare), `Content-Type: application/json`, ≤16 MiB body, strict JSON (`DisallowUnknownFields`), method check. Request: workspace (must match server cwd canonical path), conversation/project IDs, prompt, model, mode, offline, sandbox, skipPermissions. Runtime initializes lazily (registry/vault unlock/settings/compaction/trust/permissions/checkpoints/provenance), serializes turns; per request builds permission-matrix approver (strict/always-proceed/accept-edits/auto/plan/proceed-in-sandbox/skip), optional sandbox, shell, `AllowNonWorkspace`, provenance, checkpoints. Invalid/offline/spend/compaction errors map to 400, others 500; `turnRuntime.Close` closes provenance on server shutdown.
+* `packages/cli/internal/agentcmd/agent.go` — `--server` sends `gg -p` turns to a running server via `server.json` (CSRF header, workspace match, timeout via request context), reusing shared `writeTurnOutput` (text/json/stream-json, warnings, receipts). Supports `/plan` and `/model <id> <prompt>`; other slash commands require running without `--server`; rejects `-i`.
+* `packages/daemon/sandbox.go`, `tools_command.go`, `agentcmd` — `server.json` added to sandbox-sensitive masked paths; sandboxed commands omit `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`; combined with env scrub, local API calls from the sandbox fail with HTTP 403 (missing CSRF).
+* Tests: `servercmd/turn_test.go` (CSRF 403, content-type 415, workspace 409, successful turn + persisted conversation, empty prompt/bad mode/unknown field 400, GET 405); `agentcmd` `TestHeadlessServerAttach` (text/JSON forwarding, payload fields, server error propagation, slash rejection).
+* Live NeuralWatt: `gg server start` → `gg -p "..." --server --model openai-compatible/deepseek-v4.1-flash` → `SERVER-LIVE` with cost receipt → `gg agentview --json` listed the server conversation → `gg server stop`.
+
+**Design decisions & shortcuts:**
+* `/v1/turn` is an internal loopback daemon API (not a protobuf Connect service) bound to the workspace where `gg server run` started.
+* Client-local overrides not forwarded to the server: `--max-spend`, `--settings`, `--add-dir`, `--agent`, `--context-size`/`--auto-compact`, `--log-file`; server uses its stored settings. TUI `--server` attach and free-form slash commands over `--server` pending (`shortcut:`).
+* Turns serialize per server; client cancellation uses request context; provider cancellation depends on provider honoring context.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for CLI and daemon packages.
+
+### Slice 2 — Sandbox Parity: Process-Tree Kill, `--add-dir` Binding, Env/Mask Coverage (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/daemon/sandbox.go` — `SandboxOptions.ExtraDirs` validated canonical directories; `sensitivePathsForRoots` scans workspace + extra roots for `.env*`/`.git-credentials` (skipping `.git`, symlinks/reparse points) while keeping `sensitivePaths` wrapper; `Sandbox` stores `extraDirs` for platforms.
+* `packages/daemon/sandbox_profile.go` — Seatbelt `seatbeltProfileWithRoots` allows `file-write*` subpaths for extra dirs; bubblewrap `bwrapArgsWithRoots` adds `--bind extra extra`; `runOSCommand` now starts via `processGroup` (Unix `Setpgid`, Windows Job Object) and kills the whole process tree on context cancellation/timeout instead of `exec.CommandContext` direct-shell kill.
+* `packages/daemon/sandbox_darwin.go`, `sandbox_linux.go` — carry extra dirs; recompute sensitive paths across all roots; use root-aware profile/bwrap args.
+* `packages/daemon/sandbox_windows.go` — `windowsSandbox` carries extra dirs; `grantAccess` grants AppContainer SID full control on each extra dir; `maskHidden` checks any root; `ensureMasked` scans extra roots; AppContainer child assigned to kill-on-close Job Object (`attachJobToHandle` in `procgroup_windows.go`), timeout/cancel uses `TerminateJobObject` with `TerminateProcess` fallback.
+* `packages/cli/internal/agentcmd/agent.go` — passes resolved `--add-dir` roots to `NewSandbox`.
+* `.github/workflows/ci.yml` — installs `bubblewrap` on Ubuntu runners so Linux live sandbox tests run (skip visibly if namespaces unavailable).
+* Tests: `TestSandboxExtraDirsProfilesAndSensitiveScan` (Seatbelt write subpath, bwrap bind args, extra `.env` masking, invalid extra dir), `TestSandboxExtraDirAccessLive` (live AppContainer reads file in extra dir on Windows; skips if unavailable).
+
+**Design decisions & shortcuts:**
+* Extra directories are writable in the sandbox (mirroring `--add-dir` boundary) and their `.env*` files are masked; home secrets still masked globally.
+* Windows AppContainer ACL edits remain persistent on disk (documented earlier); unmask/cleanup helper still pending.
+* `runOSCommand` shared by Seatbelt/bubblewrap; Windows AppContainer path uses its own Job Object assignment rather than `exec.Cmd`.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for CLI and daemon packages; live Windows AppContainer extra-dir test passes.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)

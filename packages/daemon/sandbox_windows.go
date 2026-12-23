@@ -46,6 +46,7 @@ type windowsSandbox struct {
 	workspace     string
 	homeDir       string
 	tempDir       string
+	extraDirs     []string
 	containerName string
 	sid           *windows.SID
 	internetSID   *windows.SID
@@ -61,7 +62,7 @@ func newPlatformSandbox(s *Sandbox, look func(string) (string, error)) (sandboxP
 		return nil, fmt.Errorf("%w: Windows AppContainer sandbox requires Windows 11 24H2 (build %d+), found build %d",
 			ErrSandboxUnavailable, appContainerMinBuild, ver.BuildNumber)
 	}
-	hidden, err := sensitivePaths(s.workspace, s.homeDir)
+	hidden, err := sensitivePathsForRoots(s.workspace, s.homeDir, s.extraDirs)
 	if err != nil {
 		return nil, err
 	}
@@ -79,6 +80,7 @@ func newPlatformSandbox(s *Sandbox, look func(string) (string, error)) (sandboxP
 		workspace:     s.workspace,
 		homeDir:       s.homeDir,
 		tempDir:       s.tempDir,
+		extraDirs:     append([]string(nil), s.extraDirs...),
 		containerName: name,
 		sid:           sid,
 		internetSID:   internetSID,
@@ -172,6 +174,11 @@ func (p *windowsSandbox) grantAccess(hidden []sensitivePath) error {
 	if err := runIcacls(p.workspace, "/grant", sid+":(OI)(CI)F", "/T", "/Q"); err != nil {
 		return fmt.Errorf("daemon: grant sandbox workspace access: %w", err)
 	}
+	for _, extra := range p.extraDirs {
+		if err := runIcacls(extra, "/grant", sid+":(OI)(CI)F", "/T", "/Q"); err != nil {
+			return fmt.Errorf("daemon: grant sandbox extra directory access: %w", err)
+		}
+	}
 	return p.maskHidden(hidden)
 }
 
@@ -182,7 +189,7 @@ func (p *windowsSandbox) maskHidden(hidden []sensitivePath) error {
 	sid := "*" + p.sid.String()
 	const allApplicationPackages = "*S-1-15-2-1"
 	for _, h := range hidden {
-		if !pathUnderWorkspace(p.workspace, h.Path) {
+		if !pathUnderAnyRoot(p.workspace, p.extraDirs, h.Path) {
 			continue
 		}
 		key := strings.ToLower(filepath.Clean(h.Path))
@@ -214,11 +221,23 @@ func (p *windowsSandbox) maskHidden(hidden []sensitivePath) error {
 // ensureMasked recomputes sensitive paths before each command so files such as
 // .env created after Sandbox initialization are masked too.
 func (p *windowsSandbox) ensureMasked() error {
-	hidden, err := sensitivePaths(p.workspace, p.homeDir)
+	hidden, err := sensitivePathsForRoots(p.workspace, p.homeDir, p.extraDirs)
 	if err != nil {
 		return err
 	}
 	return p.maskHidden(hidden)
+}
+
+func pathUnderAnyRoot(workspace string, extra []string, target string) bool {
+	if pathUnderWorkspace(workspace, target) {
+		return true
+	}
+	for _, extraDir := range extra {
+		if pathUnderWorkspace(extraDir, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func pathUnderWorkspace(workspace, target string) bool {
@@ -336,6 +355,7 @@ func (p *windowsSandbox) run(ctx context.Context, req sandboxRunRequest) (int, b
 		stderrW.Close()
 		return -1, false, fmt.Errorf("daemon: sandbox start failed: %w", err)
 	}
+	job := attachJobToHandle(pi.Process)
 	_ = windows.CloseHandle(pi.Thread)
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
@@ -377,11 +397,18 @@ func (p *windowsSandbox) run(ctx context.Context, req sandboxRunRequest) (int, b
 		} else {
 			canceled = true
 		}
-		_ = windows.TerminateProcess(pi.Process, 1)
+		if job != 0 {
+			_ = windows.TerminateJobObject(job, 1)
+		} else {
+			_ = windows.TerminateProcess(pi.Process, 1)
+		}
 		<-waitDone
 	}
 	var exitCode uint32
 	err = windows.GetExitCodeProcess(pi.Process, &exitCode)
+	if job != 0 {
+		_ = windows.CloseHandle(job)
+	}
 	_ = windows.CloseHandle(pi.Process)
 	wg.Wait()
 	runtime.KeepAlive(cmdLine)

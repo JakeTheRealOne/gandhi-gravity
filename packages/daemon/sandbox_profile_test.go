@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -163,5 +164,39 @@ func TestSandboxChildEnvScrubsSecrets(t *testing.T) {
 		if strings.Contains(joined, drop) {
 			t.Fatalf("sensitive env %q leaked", drop)
 		}
+	}
+}
+
+func TestSandboxExtraDirsProfilesAndSensitiveScan(t *testing.T) {
+	ws := t.TempDir()
+	extra := t.TempDir()
+	if err := os.WriteFile(filepath.Join(extra, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sb := seatbeltProfileWithRoots(ws, "/tmp/t", []string{extra}, nil)
+	if !strings.Contains(sb, "(subpath "+quoteSBPL(extra)+")") {
+		t.Fatalf("seatbelt profile missing extra dir: %s", sb)
+	}
+	shell := ShellSpec{Path: "/bin/sh", Name: "sh"}
+	bw := bwrapArgsWithRoots(ws, "/tmp/t", ws, shell, "echo hi", []string{extra}, nil)
+	joined := strings.Join(bw, " ")
+	if !strings.Contains(joined, "--bind "+extra+" "+extra) {
+		t.Fatalf("bwrap args missing extra dir: %v", bw)
+	}
+	hidden, err := sensitivePathsForRoots(ws, "", []string{extra})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, h := range hidden {
+		if h.Path == filepath.Join(extra, ".env") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("extra root .env not masked: %+v", hidden)
+	}
+	if _, err := NewSandbox(SandboxOptions{Workspace: ws, GOOS: "linux", ExtraDirs: []string{filepath.Join(extra, "missing")}}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("missing extra dir err=%v", err)
 	}
 }

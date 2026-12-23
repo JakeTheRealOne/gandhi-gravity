@@ -368,7 +368,6 @@ func TestHeadlessTimeoutOfflineAndArgErrors(t *testing.T) {
 		want string
 	}{
 		{"bad input format", []string{"-p", "hi", "--input-format", "xml"}, "invalid --input-format"},
-		{"server attach", []string{"-p", "hi", "--server"}, "not implemented"},
 		{"server conflict", []string{"-p", "hi", "--server", "--no-server"}, "mutually exclusive"},
 		{"bad agent name", []string{"-p", "hi", "--agent", "../evil"}, "invalid --agent"},
 		{"bad output format", []string{"-p", "hi", "--output-format", "xml"}, "invalid --output-format"},
@@ -1074,5 +1073,57 @@ func TestHeadlessOneShotModelSlash(t *testing.T) {
 	}
 	if code, _, errOut := runHeadless(t, env.ws, "-p", "/model missing/model hi"); code != 1 || !strings.Contains(errOut, "/model") {
 		t.Fatalf("missing model exit=%d stderr=%q", code, errOut)
+	}
+}
+
+func TestHeadlessServerAttach(t *testing.T) {
+	env := setupHeadless(t)
+	var got serverTurnPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/turn" || r.Header.Get("X-Gandhi-CSRF-Token") != "tok-xyz" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if got.Prompt == "fail please" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"boom from server"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": daemon.TurnResult{
+			ConversationID: "conv-remote", Text: "remote answer", ModelID: got.Model, Provider: "openai",
+			Usage: vault.Usage{InputTokens: 10, OutputTokens: 2}, CostUSD: 0.001,
+		}})
+	}))
+	t.Cleanup(srv.Close)
+	dir := filepath.Join(os.Getenv("HOME"), ".gandhi-gravity", "cli", "daemon")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := json.Marshal(map[string]any{"pid": 1, "address": strings.TrimPrefix(srv.URL, "http://"), "csrfToken": "tok-xyz"})
+	if err := os.WriteFile(filepath.Join(dir, "server.json"), st, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runHeadless(t, env.ws, "-p", "hello server", "--server", "--model", "openai/test-model")
+	if code != 0 || out != "remote answer\n" || !strings.Contains(errOut, "Model -> openai/test-model") {
+		t.Fatalf("server attach exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if got.Prompt != "hello server" || got.Model != "openai/test-model" || got.Workspace != env.ws {
+		t.Fatalf("payload = %+v", got)
+	}
+	code, out, errOut = runHeadless(t, env.ws, "-p", "hello server", "--server", "--model", "openai/test-model", "--output-format", "json")
+	if code != 0 || !strings.Contains(out, `"text": "remote answer"`) {
+		t.Fatalf("server json exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	code, _, errOut = runHeadless(t, env.ws, "-p", "fail please", "--server", "--model", "openai/test-model")
+	if code != 1 || !strings.Contains(errOut, "boom from server") {
+		t.Fatalf("server error exit=%d stderr=%q", code, errOut)
+	}
+	if code, _, _ := runHeadless(t, env.ws, "-p", "/help", "--server"); code != 2 {
+		t.Fatalf("server slash non-model exit=%d", code)
 	}
 }

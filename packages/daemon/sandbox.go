@@ -23,6 +23,7 @@ type SandboxOptions struct {
 	TempDir   string // optional dedicated writable temp dir; created when empty
 	GOOS      string // optional override for tests
 	LookPath  func(string) (string, error)
+	ExtraDirs []string // additional directories mounted read/write in the sandbox (--add-dir)
 }
 
 type Sandbox struct {
@@ -32,6 +33,7 @@ type Sandbox struct {
 	tempOwned bool
 	goos      string
 	closed    bool
+	extraDirs []string
 	platform  sandboxPlatform
 }
 
@@ -104,12 +106,30 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		}
 		temp = filepath.Clean(resolveSymlinksBestEffort(abs))
 	}
+	var extraDirs []string
+	for _, raw := range opts.ExtraDirs {
+		dir := strings.TrimSpace(raw)
+		if dir == "" {
+			continue
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid extra directory", ErrInvalidInput)
+		}
+		resolved := filepath.Clean(resolveSymlinksBestEffort(abs))
+		info, err := os.Stat(resolved)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%w: extra directory is not an existing directory", ErrInvalidInput)
+		}
+		extraDirs = append(extraDirs, resolved)
+	}
 	s := &Sandbox{
 		workspace: resolvedWS,
 		homeDir:   home,
 		tempDir:   temp,
 		tempOwned: tempOwned,
 		goos:      goos,
+		extraDirs: extraDirs,
 	}
 	p, err := newPlatformSandbox(s, look)
 	if err != nil {
@@ -197,6 +217,10 @@ func sandboxChildEnv(env []string) []string {
 // ~/.ssh, ~/.git-credentials, vault.enc, and .env/.env.*/.git-credentials files
 // inside the workspace. Symlinks/reparse points are never followed.
 func sensitivePaths(workspace, home string) ([]sensitivePath, error) {
+	return sensitivePathsForRoots(workspace, home, nil)
+}
+
+func sensitivePathsForRoots(workspace, home string, extraRoots []string) ([]sensitivePath, error) {
 	seen := map[string]sensitivePath{}
 	add := func(p string, isDir bool) {
 		p = filepath.Clean(p)
@@ -215,42 +239,50 @@ func sensitivePaths(workspace, home string) ([]sensitivePath, error) {
 				add(p, info.IsDir())
 			}
 		}
-		for _, name := range []string{".git-credentials", ".env", ".env.local", ".env.production", ".env.development", ".env.test", filepath.Join(".gandhi-gravity", "vault.enc")} {
+		for _, name := range []string{".git-credentials", ".env", ".env.local", ".env.production", ".env.development", ".env.test", filepath.Join(".gandhi-gravity", "vault.enc"), filepath.Join(".gandhi-gravity", "cli", "daemon", "server.json")} {
 			p := filepath.Join(home, name)
 			if info, err := os.Lstat(p); err == nil && !isReparseOrSymlink(info) && !info.IsDir() {
 				add(p, false)
 			}
 		}
 	}
-	walkErr := filepath.WalkDir(workspace, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if p == workspace {
-			return nil
-		}
-		name := d.Name()
-		info, infoErr := d.Info()
-		if infoErr != nil {
-			return infoErr
-		}
-		if isReparseOrSymlink(info) {
+	roots := append([]string{workspace}, extraRoots...)
+	var walkErr error
+	for _, root := range roots {
+		root := root
+		walkErr = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if p == root {
+				return nil
+			}
+			name := d.Name()
+			info, infoErr := d.Info()
+			if infoErr != nil {
+				return infoErr
+			}
+			if isReparseOrSymlink(info) {
+				if info.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if info.IsDir() {
-				return filepath.SkipDir
+				if name == ".git" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if name == ".env" || strings.HasPrefix(name, ".env.") || name == ".git-credentials" {
+				add(p, false)
 			}
 			return nil
+		})
+		if walkErr != nil {
+			break
 		}
-		if info.IsDir() {
-			if name == ".git" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if name == ".env" || strings.HasPrefix(name, ".env.") || name == ".git-credentials" {
-			add(p, false)
-		}
-		return nil
-	})
+	}
 	if walkErr != nil {
 		return nil, fmt.Errorf("daemon: scan workspace sensitive files: %w", walkErr)
 	}

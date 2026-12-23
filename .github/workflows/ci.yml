@@ -19,6 +19,9 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache: true
+      - name: install bubblewrap (Linux sandbox live tests)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - name: gofmt
         if: runner.os != 'Windows'
         run: test -z "$(gofmt -l packages)"

@@ -261,3 +261,35 @@ func TestSandboxCloseRemovesTempDir(t *testing.T) {
 		t.Fatalf("temp dir survived Close: %v", err)
 	}
 }
+
+func TestSandboxExtraDirAccessLive(t *testing.T) {
+	ws := t.TempDir()
+	extra := t.TempDir()
+	extraFile := filepath.Join(extra, "extra.txt")
+	if err := os.WriteFile(extraFile, []byte("extra-visible\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := NewSandbox(SandboxOptions{Workspace: ws, HomeDir: t.TempDir(), ExtraDirs: []string{extra}})
+	if errors.Is(err, ErrSandboxUnavailable) {
+		t.Skipf("sandbox unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+	shellName, command := "sh", `cat "`+extraFile+`"`
+	if runtime.GOOS == "windows" {
+		shellName, command = "cmd", `type `+extraFile
+	}
+	shell, err := ResolveShell(shellName, ShellResolverOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code, _, err := sb.Run(context.Background(), sandboxRunRequest{
+		Shell: shell, Command: command, Cwd: ws, Stdout: &out, Stderr: &errBuf, Env: os.Environ(),
+	})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "extra-visible") {
+		t.Fatalf("extra dir access code=%d out=%q stderr=%q err=%v", code, out.String(), errBuf.String(), err)
+	}
+}

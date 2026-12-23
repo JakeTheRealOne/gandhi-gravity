@@ -433,8 +433,18 @@ func serve(ctx context.Context, addr string, stdout io.Writer) error {
 	if stdout != nil {
 		fmt.Fprintf(stdout, "gg server listening on http://%s\n", st.Address)
 	}
+	convHandler := daemon.NewConversationHTTPHandler(store, token)
+	turnRT, err := newTurnRuntime(currentWorkspace(), store, token)
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	defer turnRT.Close()
+	mux := http.NewServeMux()
+	mux.Handle("/v1/turn", turnRT)
+	mux.Handle("/", convHandler)
 	srv := &http.Server{
-		Handler:           daemon.NewConversationHTTPHandler(store, token),
+		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
