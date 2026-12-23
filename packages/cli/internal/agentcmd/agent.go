@@ -194,6 +194,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	if code != 0 {
 		return code
 	}
+	settings, code = applyLocalConcurrencyEnv(settings, stderr)
+	if code != 0 {
+		return code
+	}
 	if !setFlags["offline"] && settings.OfflineMode {
 		offline = true
 	}
@@ -531,6 +535,21 @@ func loadSessionSettings(cwd, override string, stderr io.Writer) (daemon.CLISett
 		fmt.Fprintf(stderr, "gg: invalid --settings override: %v\n", err)
 		return daemon.CLISettings{}, 2
 	}
+	return s, 0
+}
+
+// applyLocalConcurrencyEnv applies GG_LOCAL_MAX_CONCURRENCY over settings.
+func applyLocalConcurrencyEnv(s daemon.CLISettings, stderr io.Writer) (daemon.CLISettings, int) {
+	raw := strings.TrimSpace(os.Getenv("GG_LOCAL_MAX_CONCURRENCY"))
+	if raw == "" {
+		return s, 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > 32 {
+		fmt.Fprintf(stderr, "gg: invalid GG_LOCAL_MAX_CONCURRENCY %q: must be 0-32\n", raw)
+		return daemon.CLISettings{}, 2
+	}
+	s.LocalMaxConcurrency = n
 	return s, 0
 }
 

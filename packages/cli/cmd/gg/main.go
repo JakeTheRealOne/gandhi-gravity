@@ -10,6 +10,7 @@ import (
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/checkpointscmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/conversationscmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/costcmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/localcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/modelscmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/servercmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/trustcmd"
@@ -41,6 +42,8 @@ func main() {
 		os.Exit(checkpointscmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "conversations":
 		os.Exit(conversationscmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "local":
+		os.Exit(localcmd.Run(args[1:], os.Stdout, os.Stderr))
 	case args[0] == "cost" || args[0] == "usage":
 		os.Exit(costcmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "models":
@@ -76,6 +79,7 @@ Usage:
   gg cost [--session <id> | --today | --month] [--json]      (alias: usage)
   gg checkpoints <list | diff <id> | restore <id> [--code-only|--chat-only] | gc>
   gg conversations <list | clean | compact>
+  gg local <status | discover> [--json]
   gg help
 
 Run "gg <subcommand> help" for command details.`)

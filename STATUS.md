@@ -58,7 +58,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | ID | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
 | PRD-MOD-001 | Editable model registry & full parameter control | Done | `models.json` schema + strict validation, catalog sync preserving edits, `gg models list/add/edit/sync/router`. Per-conversation composer overrides and the Settings "Models & Parameters" UI (FSD §5.1) pending. |
-| PRD-MOD-002 | 100% locally runnable inference & hardware governor | On it | Local provider adapters (`ollama`, `lmstudio`, `vllm`, `litert-lm` store/probe), `--offline` blocking, process-wide `LocalGPUGovernor` (default 1), `settings.localMaxConcurrency` wired in `gg -p`. Missing: **`llama.cpp`/`llama-server`** runtime support, LiteRT specifics, RAM/VRAM detection badges (*Fits in VRAM* / *Partial Offload* / *Too Large*), `GG_LOCAL_MAX_CONCURRENCY` env wiring, UI Local Runtimes manager. |
+| PRD-MOD-002 | 100% locally runnable inference & hardware governor | On it | Local provider adapters (`ollama`, `lmstudio`, `vllm`, `litert-lm` store/probe), `--offline` blocking, process-wide `LocalGPUGovernor` (default 1), `settings.localMaxConcurrency` and `GG_LOCAL_MAX_CONCURRENCY` wired in `gg -p`; `gg local status|discover` probes Ollama/LM Studio/vLLM/llama-server. Missing: **`llama.cpp`/`llama-server`** runtime support, LiteRT specifics, RAM/VRAM detection badges (*Fits in VRAM* / *Partial Offload* / *Too Large*), `gg local pull`/`serve`, UI Local Runtimes manager. |
 | PRD-MOD-003 | User-controlled context size & compaction policy | Done | Ceiling precedence, `auto`/`ask`/`off` modes (50–95%), dedicated `compactionModel`, pinned `AGENTS.md`/`GANDHI.md` never evicted, `--context-size`, `--auto-compact`, env vars, settings.json read, `gg conversations compact`. `Ask Before Compacting` now offers **Compact Now / Summarize Partial Range / Continue Without Compacting** via `CompactionAsker` (interactive on a `gg -p` TTY; non-TTY still pauses with `ErrCompactionPause`); summary usage is recorded in the cost ledger and `state.summary` is updated. Remaining: `/compact` slash (slash runtime A7), UI slider/popover, partial range picker UI. |
 | PRD-MOD-004 | `Auto` smart model router | Done | 4-slot mapping (`fast`, `coding`, `reasoning`, `localPrivate`), deterministic classifier using FSD §7.5 inputs (prompt signals, slash command, estimated token length, tool history, diff presence, stack traces), offline→local selection, `Auto -> <model>` attribution; `openrouter/auto` delegation is supported by mapping a slot to an `openrouter/auto` profile. Remaining: UI model picker at top (UI section). |
 | PRD-MOD-005 | Cross-provider `Orchestrator` pairing | To do | `--model orchestrator` currently returns `ErrUnsupportedModelRef`; planner/executor pairing + escalation not built. |
@@ -68,11 +68,11 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 | ID | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| PRD-CAP-001 | Unified shared local store across App, CLI & extensions | On it | SQLite + JSONL under `~/.gandhi-gravity/data/`, `ConversationService`, `gg -c` resume. Gaps vs FSD §1.2: `DeleteConversation` does not remove orphaned shadow checkpoints; `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child-env injection not wired; Desktop/IDE/ACP consumers still to build. |
+| PRD-CAP-001 | Unified shared local store across App, CLI & extensions | On it | SQLite + JSONL under `~/.gandhi-gravity/data/`, `ConversationService`, `gg -c` resume. `DeleteConversation` now removes checkpoint rows and best-effort deletes orphan shadow refs (`ab97962`+A4). Gaps vs FSD §1.2: `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child-env injection not wired; Desktop/IDE/ACP consumers still to build. |
 | PRD-CAP-002 | Unrestricted dual interface layouts | To do | Desktop UI not started. |
 | PRD-CAP-003 | Rich prompt prefixes, `@` mentions & lockable organization | On it | Lockable conversation titles (`titleLocked`) implemented in store/API. Missing: `/` commands, `@` mentions, media/zip attachments, `!` bash/`?` overlay, drafts, queued prompts. |
 | PRD-CAP-004 | Universal search & command palette | To do | Not started. |
-| PRD-CAP-005 | 5-mode atomic file + chat checkpointing & partial compaction | Done | Private shadow git store, auto pre-turn/pre-mutating-tool snapshots, all 5 rewind modes + diff preview + retention (engine), `gg checkpoints list/diff/restore/gc` matching FSD §3.1. Remaining: summarize modes (4)/(5) have no CLI/slash entry point yet (FSD exposes them via `/rewind` and `MNU-26`); delete cleanup tracked under PRD-CAP-001; UI picker pending. |
+| PRD-CAP-005 | 5-mode atomic file + chat checkpointing & partial compaction | Done | Private shadow git store, auto pre-turn/pre-mutating-tool snapshots, all 5 rewind modes + diff preview + retention (engine), `gg checkpoints list/diff/restore/gc` matching FSD §3.1. Remaining: summarize modes (4)/(5) have no CLI/slash entry point yet (FSD exposes them via `/rewind` and `MNU-26`); UI picker pending. Delete cleanup landed (checkpoint rows removed, best-effort shadow ref delete/GC). |
 | PRD-CAP-006 | Live context & cost ring + `/btw` side questions | To do | Not started. |
 | PRD-CAP-007 | Conversation forking, split panes & Connect RPC | On it | CSRF-protected `ConversationService` Connect HTTP+JSON API implemented. Missing: `/fork`, worktree fork, split panes, composer pill. |
 | PRD-CAP-008 | Structured artifacts, plan gates & inline feedback | On it | `brain/<id>/` directory lifecycle only. Missing: artifact CRUD, plan gates, comments, image region annotations. |
@@ -110,7 +110,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | Component | Status | Notes |
 | :--- | :--- | :--- |
 | §1.1 Turn execution, checkpointing, routing & security lifecycle | On it | Turn loop, checkpoints, auto routing, permissions, sandbox, spend-cap checks/warnings/hard pause wired. Pending: streaming responses, approval UI/remote sync, spend-cap pause banner UI, `Orchestrator`, lifecycle hooks (`SessionStart`/`PreInvocation`/`PreToolUse`/`PostToolUse`/`PostInvocation`/`Stop` — `hooks.json` not started), Agent Blame hunk provenance. |
-| §1.2 `ConversationService` Connect HTTP+JSON API | On it | `Create/List/Get/Update/Delete`, CSRF/protocol/content-type enforcement, error mapping. Pending: `DeleteConversation` removal of orphaned shadow checkpoints; child-env injection (`GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID`) into sandboxed tools; 403 inside terminal sandbox (marker) once sandbox env exists. |
+| §1.2 `ConversationService` Connect HTTP+JSON API | On it | `Create/List/Get/Update/Delete`, CSRF/protocol/content-type enforcement, error mapping. `DeleteConversation` removes orphan checkpoint rows and best-effort shadow refs. Pending: child-env injection (`GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID`) into sandboxed tools; 403 inside terminal sandbox (marker) once sandbox env exists. |
 | §1.3 Encrypted local key vault & provider normalization | On it | See PRD-OSS-002/003. |
 | §1.4 Editable model registry schema (`models.json`) | Done | Schema + validation + catalog sync. |
 | §1.5 Outbound multi-device remote control protocol | To do | Not started. |
@@ -139,7 +139,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `gg conversations` | Done | `list`, `clean` (archived-only, `--dry-run`), `compact <id> [--model]`. |
 | `gg help [subcommand]` | On it | Top-level `gg help` works; `gg help <subcommand>` does not forward to subcommand help. |
 | `gg install` | To do | Not started. |
-| `gg local` | To do | Not started. |
+| `gg local` | On it | `status` (hardware OS/arch/CPU, concurrency, probed runtimes) and `discover` (reachable Ollama/LM Studio/vLLM/llama-server endpoints, `--json`) implemented; `pull <model>` and `serve` still exit 2 not implemented. |
 | `gg mcp` | To do | Not started. |
 | `gg mic-serve` | To do | Not started. |
 | `gg models` | Done | `list`, `add`, `edit`, `sync`, `router`, `--json`. |
@@ -195,7 +195,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `GG_AUTO_COMPACT` | Done | `85%`/`ask`/`off`; flags win. |
 | `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OLLAMA_HOST`, `GG_CUSTOM_BASE_URL` | To do | Provider env overrides not implemented (keys must be in vault). |
 | `GG_MAX_SPEND_USD` | Done | Session-cap override; `--max-spend` flag wins; invalid exits 2. |
-| `GG_LOCAL_MAX_CONCURRENCY` | To do | `AgentOptions.LocalMaxConcurrency` exists; env not wired. |
+| `GG_LOCAL_MAX_CONCURRENCY` | Done | `0-32`; overrides `settings.localMaxConcurrency` in `gg -p`; invalid exits 2. |
 | `GG_OTEL_EXPORTER_OTLP_ENDPOINT` | To do | OTLP export not implemented. |
 | `GG_CLI_GRAPHICS`, `GG_CLI_OSC94`, `GG_CLI_MAC_OPTION_AS_ALT`, `GG_DISABLE_AUTO_UPDATE` | To do | No TUI/updater yet. |
 | `GG_UPDATE_URL` | To do | FSD §9.1 enterprise update-feed override; no updater yet (PRD-LIFE-002). |
@@ -294,7 +294,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `contextCeiling`, `compactionMode`, `compactionThresholdPct`, `compactionModel`, `maxRuleBytes` | Done | Read by `daemon.OpenCLISettings`; consumed by agent/CLI. |
 | `model`, `agentMode`, `toolPermission`, `artifactReviewPolicy`, `enableTerminalSandbox`, `allowNonWorkspaceAccess`, `shell`, `offlineMode`, `sandboxProxy` | On it | Wired in `gg -p`: `model` default, `agentMode`/`--mode`, `toolPermission` presets (`request-review`, `proceed-in-sandbox`, `always-proceed`, `strict`), `enableTerminalSandbox`, `shell`, `offlineMode`. Parsed/validated but not enforced yet: `artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`. |
 | `spendCaps` (`perTurnUsd`, `perSessionUsd`, `dailyUsd`) | Done | Parsed/validated (`0`–`1,000,000`, finite; bad type = corrupt, bad value = invalid) and enforced by `Agent.RunTurn`; soft warning at 80%. Interactive Resume/Adjust Cap UI, monthly and token ceilings remain open (see PRD-OSS-005). |
-| `localMaxConcurrency` | Done | Passed from settings into `AgentOptions.LocalMaxConcurrency` (0 = process-wide default 1; explicit >0 creates a per-agent governor). `GG_LOCAL_MAX_CONCURRENCY` env still pending. |
+| `localMaxConcurrency` | Done | Passed from settings into `AgentOptions.LocalMaxConcurrency` (0 = process-wide default 1; explicit >0 creates a per-agent governor). `GG_LOCAL_MAX_CONCURRENCY` env wired in `gg -p`. |
 | `orchestrator` (`planner`, `executor`) | On it | Key parsed/validated; Orchestrator execution still not implemented (PRD-MOD-005). |
 | `checkpoints` (`enabled`, `maxCount`, `retentionDays`) | On it | `gg -p` honors `enabled` (false skips engine) and passes `maxCount`/`retentionDays` to the engine; `gg checkpoints` subcommand still uses defaults. |
 | `agentBlame` (`enabled`, `gitNotes`) | On it | Key parsed/validated; Agent Blame backend not started (PRD-CAP-012). |
@@ -350,7 +350,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | Built-in subagents (`self`, `research`, `browser`, `image-generator`) | To do | Not started. |
 | `Auto` router complexity selection (<5 ms) | Done | Deterministic heuristic over prompt + FSD §7.5 turn context (slash command, estimated token length ≥32k, tool history, diff markers, stack traces) in `<5ms`; `openrouter/auto` delegation via a slot mapped to an `openrouter/auto` profile. |
 | `Orchestrator` (planner/executor pairing + escalation) | To do | Explicitly unsupported today. |
-| Local GPU Concurrency Queue Governor | Done | Process-wide default limit 1 (`LocalMaxConcurrency` option, cap 32); settings/env wiring pending. |
+| Local GPU Concurrency Queue Governor | Done | Process-wide default limit 1 (`LocalMaxConcurrency` option, cap 32); `settings.localMaxConcurrency` / `GG_LOCAL_MAX_CONCURRENCY` wired in `gg -p` (explicit >0 creates a per-agent governor, not shared across processes). |
 | `/swarm`, `/boost`, `/teamwork`, `/run-workflow` | To do | Not started. |
 | Scheduled automations / cron sidecars (`sidecars/<id>/sidecar.json`) | To do | Not started. |
 
@@ -457,16 +457,17 @@ Timing is stated as slice counts and test gates, not calendar dates — the repo
 
 Yes, today — through the terminal, without a TUI or any UI:
 * `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing with FSD §7.5 complexity inputs, `--offline`, checkpoints, `--context-size`, `--auto-compact` (interactive Ask choices on a TTY), spend caps (`spendCaps` in settings, `--max-spend`, `GG_MAX_SPEND_USD`), `--print-timeout`, `-c`/`--conversation` resume, text/`json`/`stream-json` output (incl. `spendWarnings`), `--mode`/`--effort`/`--thinking-budget`, `--settings` override, `--json-schema`, `--agent`, `--add-dir`, `--log-file`, `--project`/`--new-project`, `--no-server`.
-* Management commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`.
+* Management commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`, `gg local status|discover`.
 
 Not testable by a user yet: interactive TUI / slash commands, spend-cap pause banner UI, Desktop App / Remote Control Web UI, review/security-review workflows, Agent Blame, multi-agent, browser, voice/remote.
 
 ### 5.2 Immediate next slice
 
-**A1** (`2888477`), **A2** (`ef09f97`), and **A3** (`e043bc2`, `ab97962`) are implemented. **Next: A4 — daemon/security gaps**:
+**A1** (`2888477`), **A2** (`ef09f97`), **A3** (`e043bc2`, `ab97962`), and **A4 (in progress, working tree)**: done this slice — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`. **Next / still skipped in A4**:
 * `gg server` attachment (`--server` flag) and child-env injection of `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID`.
-* `DeleteConversation` orphan shadow-checkpoint cleanup; `gg local` discovery/status; Unix sandbox live verification; real OS keyring verification; Restricted Mode gating for workspace configs as loaders land.
-* Deferred A3 leftovers: `--input-format json|stream-json`, `GG_LOCAL_MAX_CONCURRENCY`, reserved settings-key enforcement (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`), `gg checkpoints` reading `checkpoints` settings, sandbox binding for `--add-dir`.
+* Requires non-Windows hosts/real environments: live macOS Seatbelt + Linux bubblewrap verification, real OS keyring integration test (fake only today).
+* `gg local pull`/`serve` + RAM/VRAM fit badges; Restricted Mode gating for MCP/hooks/workflows/plugin binaries/repo env loaders once those loaders exist.
+* Deferred A3 leftovers: `--input-format json|stream-json`, reserved settings-key enforcement (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`), `gg checkpoints` reading `checkpoints` settings, sandbox binding for `--add-dir`, settings writer/`/config`.
 
 ### 5.3 Roadmap to CLI MVP (ordered slices)
 
@@ -477,7 +478,7 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 | **A1** | Spend circuit breakers (USD caps, 80% warnings, clean pause/resume; monthly/token ceilings + banner open) | PRD-OSS-005, FSD §3.2/§5.2 | — done (`2888477`) |
 | **A2** | Finish context/compaction/router gaps: Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation (committed `ef09f97`; `/compact` slash waits on A7) | PRD-MOD-003, PRD-MOD-004, FSD §7.5 | — implemented |
 | **A3** | Settings + flags parity: permissions path, wired settings keys, `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--project`/`--new-project`/`--log-file`, `--agent`, `--add-dir`, `--output-format stream-json`, `--no-server` (implemented; `--server` attach/input formats and reserved-key enforcement moved to A4/backends) | FSD §3.2, §5.2 | — implemented |
-| **A4** | Daemon/security gaps: `gg server` injection of `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` + attach; `DeleteConversation` orphan checkpoint cleanup; `gg local` discovery/status; Unix sandbox live verification (macOS/Linux hosts); real OS keyring verification; Restricted Mode gating as loaders land | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings |
+| **A4** | Daemon/security gaps (working tree): done — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`. Remaining — `gg server` env injection + attach, `gg local pull`/`serve` + VRAM badges, Unix sandbox live verification (macOS/Linux hosts), real OS keyring test, Restricted Mode gating for remaining loaders | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings — in progress |
 | **A5** | Agent Blame provenance backend + `gg blame` / `/blame` | PRD-CAP-012, FSD §3.1 `gg blame`, §7.3 | A4 (store/transcript) |
 | **A6** | `/review` & `/security-review` engines + finding schema + CLI rendering + `--fix` | PRD-CAP-011, FSD §7.4 | Agent runtime |
 | **A7** | Go TUI (inline + alt-screen), slash-command dispatcher, core slash commands (`/help`, `/model`, `/context`, `/compact`, `/cost`, `/vault`, `/resume`, `/rewind`, `/rename`, `/clear`, `/exit`, `/permissions`, `/diff`, `/plan`), `gg acp` stdio server, `gg help <subcommand>` forwarding | PRD-CAP-020, FSD §3.1/§4/§6.2, §1.1 | A1–A6 |

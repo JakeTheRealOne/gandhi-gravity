@@ -812,3 +812,20 @@ func TestHeadlessA3Remainder(t *testing.T) {
 		t.Fatal("secret leaked")
 	}
 }
+
+func TestHeadlessLocalConcurrencyEnv(t *testing.T) {
+	env := setupHeadless(t)
+	t.Setenv("GG_LOCAL_MAX_CONCURRENCY", "abc")
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model"); code != 2 || !strings.Contains(errOut, "GG_LOCAL_MAX_CONCURRENCY") {
+		t.Fatalf("bad env exit=%d stderr=%q", code, errOut)
+	}
+	t.Setenv("GG_LOCAL_MAX_CONCURRENCY", "33")
+	if code, _, _ := runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model"); code != 2 {
+		t.Fatalf("high env exit=%d", code)
+	}
+	t.Setenv("GG_LOCAL_MAX_CONCURRENCY", "2")
+	if code, out, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model"); code != 0 || out != "hello json\n" {
+		t.Fatalf("valid env exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	t.Setenv("GG_LOCAL_MAX_CONCURRENCY", "")
+}

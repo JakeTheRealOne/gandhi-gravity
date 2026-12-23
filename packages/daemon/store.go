@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -733,7 +734,34 @@ func (s *Store) DeleteConversation(conversationID string) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.db.Exec(`DELETE FROM conversations WHERE id = ?`, id)
+	// Capture orphan checkpoints tied to this conversation before deleting the
+	// rows (FSD §1.2) so their private shadow refs can be removed too.
+	rows, err := s.db.Query(`SELECT id, project_id FROM checkpoints WHERE conversation_id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("daemon: load conversation checkpoints: %w", err)
+	}
+	var checkpointIDs []string
+	projectRefs := map[string][]string{}
+	for rows.Next() {
+		var cpID, projectID string
+		if err := rows.Scan(&cpID, &projectID); err != nil {
+			rows.Close()
+			return err
+		}
+		checkpointIDs = append(checkpointIDs, cpID)
+		projectRefs[projectID] = append(projectRefs[projectID], cpID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM conversations WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("daemon: delete conversation: %w", err)
 	}
@@ -744,11 +772,49 @@ func (s *Store) DeleteConversation(conversationID string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
-	// shadow checkpoints tied to the conversation do not exist yet (PRD-CAP-005).
+	if _, err := tx.Exec(`DELETE FROM checkpoints WHERE conversation_id = ?`, id); err != nil {
+		return fmt.Errorf("daemon: delete conversation checkpoints: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(filepath.Join(s.dataDir, transcriptDir, id)); err != nil {
 		return fmt.Errorf("daemon: delete brain directory: %w", err)
 	}
+	if len(checkpointIDs) > 0 {
+		s.cleanupCheckpointRefs(projectRefs)
+	}
 	return nil
+}
+
+// cleanupCheckpointRefs best-effort removes orphan refs/checkpoints/<id> from
+// each project's private shadow git repo and prunes unreachable objects.
+func (s *Store) cleanupCheckpointRefs(projectRefs map[string][]string) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		return
+	}
+	for projectID, ids := range projectRefs {
+		if !validProjectComponent(projectID) {
+			continue
+		}
+		projectDir := filepath.Join(s.dataDir, checkpointDirName, projectID)
+		shadowGit := filepath.Join(projectDir, shadowGitDirName)
+		if _, err := os.Stat(shadowGit); err != nil {
+			continue
+		}
+		env := gitSanitizedEnv(nil)
+		for _, cpID := range ids {
+			cmd := exec.Command(gitPath, "--git-dir="+gitSlash(shadowGit), "update-ref", "-d", checkpointRefPrefix+cpID)
+			cmd.Dir = projectDir
+			cmd.Env = env
+			_ = cmd.Run()
+		}
+		cmd := exec.Command(gitPath, "--git-dir="+gitSlash(shadowGit), "gc", "--prune=now", "--quiet")
+		cmd.Dir = projectDir
+		cmd.Env = env
+		_ = cmd.Run()
+	}
 }
 
 func (s *Store) conversationExists(id string) (bool, error) {

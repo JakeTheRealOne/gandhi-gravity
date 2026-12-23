@@ -23,6 +23,7 @@ const (
 	checkpointDefaultMaxCount   = 100
 	checkpointDefaultRetainDays = 30
 	checkpointRefPrefix         = "refs/checkpoints/"
+	checkpointDirName           = "checkpoints"
 	shadowGitDirName            = "shadow.git"
 	shadowIndexName             = "shadow.index"
 )
@@ -103,7 +104,7 @@ func NewCheckpointEngine(opts CheckpointEngineOptions) (*CheckpointEngine, error
 	}
 	root := strings.TrimSpace(opts.CheckpointsDir)
 	if root == "" {
-		root = filepath.Join(opts.Store.DataDir(), "checkpoints")
+		root = filepath.Join(opts.Store.DataDir(), checkpointDirName)
 	}
 	absRoot, err := filepath.Abs(root)
 	if err != nil {

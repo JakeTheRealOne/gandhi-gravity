@@ -322,21 +322,23 @@ func TestCheckpointRewindChatAndBoth(t *testing.T) {
 		t.Fatal("code_only did not restore")
 	}
 
-	// Deleted conversation fails before touching files.
+	// Unknown mode is rejected while the checkpoint still exists.
 	ws3, store3, eng3, conv3, cp3 := setupRewindScenario(t)
+	if _, err := eng3.Rewind(ctx, cp3.ID, RewindMode("bogus"), nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("unknown mode err = %v", err)
+	}
+	// Deleted conversation removes its checkpoints and fails before touching files.
 	if err := store3.DeleteConversation(conv3.ID); err != nil {
 		t.Fatal(err)
+	}
+	if cps, err := eng3.ListCheckpoints(CheckpointFilter{ConversationID: conv3.ID}); err != nil || len(cps) != 0 {
+		t.Fatalf("orphan checkpoints after delete: %+v err=%v", cps, err)
 	}
 	if _, err := eng3.Rewind(ctx, cp3.ID, RewindCodeAndChat, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted conversation rewind err = %v", err)
 	}
 	if readWorkspaceFile(t, ws3, "a.txt") != "mutated" {
 		t.Fatal("failed rewind modified workspace")
-	}
-
-	// Unknown mode / missing checkpoint.
-	if _, err := eng3.Rewind(ctx, cp3.ID, RewindMode("bogus"), nil); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("unknown mode err = %v", err)
 	}
 	if _, err := eng3.GetCheckpoint("00000000-0000-4000-8000-000000000000"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing checkpoint err = %v", err)

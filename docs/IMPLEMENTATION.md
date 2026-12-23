@@ -85,7 +85,7 @@ This file records what has actually been implemented, the decisions behind it, a
 * `packages/daemon/service_test.go` — Connect JSON round trip (create/list/get/update/delete), error code mapping, raw JSON camelCase shape, cross-instance second daemon client + transcript share, header enforcement (CSRF/protocol/content-type/method/empty token).
 
 **Deferred / follow-ups / shortcuts (current state):**
-* Still open: `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child env injection, 403 inside terminal sandbox (marker), and orphaned shadow-checkpoint cleanup on conversation delete.
+* Still open: `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child env injection, 403 inside terminal sandbox (marker). (Orphaned shadow-checkpoint cleanup on conversation delete resolved in A4 below.)
 * Landed in later slices: `gg server` lifecycle (`f5e7bea`), `gg conversations list|clean|compact`, `gg -c` resume (`f5e7bea`), shadow checkpoints (`cea9741`). Fork is still unimplemented.
 * Artifact content CRUD under `brain/<id>/` (PRD-CAP-008); only the brain dir lifecycle exists here.
 * TypeScript proto bindings for the UI/remote client.
@@ -213,7 +213,7 @@ This file records what has actually been implemented, the decisions behind it, a
 **Deferred / follow-ups / shortcuts (current state):**
 * Landed in later slice `ff14703`: auto-snapshot wiring into `Agent.RunTurn` (pre-turn and before first mutating tool).
 * Symlink/junction/reparse entries inside a workspace are excluded from snapshots entirely (not backed up or restored) for safety.
-* Still open: `DeleteConversation` does not remove checkpoint rows/refs/shadow objects tied to the conversation (PRD-CAP-001 / FSD §1.2 cleanup); `CheckpointEngine` has no cross-project GC sweep yet; summarize modes (4)/(5) not exposed via CLI/slash yet.
+* Landed in A4 below: `DeleteConversation` removes checkpoint rows and best-effort deletes their shadow refs + GCs the project repo. Still open: `CheckpointEngine` has no cross-project GC sweep yet; summarize modes (4)/(5) not exposed via CLI/slash yet.
 * Large files `> 50 MiB` are absent from shadow trees and therefore untouched by restore (by design, recorded here).
 * `ModelSummarizer` usage is not recorded in the cost ledger; `state.summary` is not updated from compaction output.
 * No `/rewind` UI/CLI picker yet (`gg checkpoints list/diff/restore/gc` landed in `f5e7bea`; slash/UI still absent), no preview size cap, no shadow checkpoint creation for forks/worktrees yet.
@@ -485,6 +485,23 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Remaining (tracked in STATUS):** `--server` attach, `--input-format json|stream-json`, `GG_LOCAL_MAX_CONCURRENCY`, enforcing reserved settings keys (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`), `gg checkpoints` honoring `checkpoints` settings, sandbox binding for `--add-dir`, settings writer/`/config`.
 
+### A4 (partial) — Orphan Checkpoint Cleanup, `gg local`, Local Concurrency Env (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/daemon/store.go` — `DeleteConversation` deletes the conversation and its `checkpoints` rows in one transaction, removes the brain dir, then best-effort removes each orphan `refs/checkpoints/<id>` from the project's private shadow git repo and runs `gc --prune=now` (sanitized git env, validated project component). Matches FSD §1.2.
+* `packages/daemon/checkpoints.go` — `checkpointDirName = "checkpoints"` constant.
+* `packages/cli/internal/localcmd/local.go` + `packages/cli/cmd/gg/main.go` — `gg local status [--json]` (hardware OS/arch/CPU, effective `localMaxConcurrency`, probed endpoints) and `gg local discover [--json]` (reachable Ollama `/api/tags`, LM Studio/vLLM/llama-server `/v1/models`; `OLLAMA_HOST` override; 600ms timeout, no redirects). `pull <model>`/`serve` exit 2 "not implemented yet".
+* `packages/cli/internal/agentcmd/agent.go` — `GG_LOCAL_MAX_CONCURRENCY` (0-32) overrides `settings.localMaxConcurrency`; invalid exits 2.
+* Tests: checkpoint test updated for orphan removal + new assertions; `localcmd` probe/discover/status/error tests; `agentcmd` `TestHeadlessLocalConcurrencyEnv`.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `localcmd`, `agentcmd`. Built `gg` and smoke-tested `gg local status` and `gg local discover` (exit 0).
+
+**Still skipped (tracked in STATUS):**
+* `gg server` attachment (`--server`) and child-env injection (`GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID`).
+* Live macOS Seatbelt / Linux bubblewrap verification and real OS keyring integration test (environment limit on this Windows host; backend/keyring remain fake/compile-checked only as previously documented).
+* `gg local pull`/`serve`, RAM/VRAM fit badges; Restricted Mode gating for MCP/hooks/workflows/plugin binaries/repo env loaders (loaders not built yet).
+* Deferred A3 leftovers: `--input-format json|stream-json`, reserved settings-key enforcement (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`), `gg checkpoints` honoring `checkpoints` settings, sandbox binding for `--add-dir`, settings writer/`/config`.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)
@@ -527,7 +544,7 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 11. ~~**A1:** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume~~ — done (`2888477`); monthly/token ceilings + banner remain open.
 12. ~~**A2:** context/compaction/router gaps — Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation~~ — done (`ef09f97`; `/compact` slash waits on A7).
 13. ~~**A3:** settings + flags parity~~ — done (`e043bc2`, `ab97962`); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
-14. **Next (A4):** daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+14. **A4 (in progress, working tree):** done — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`. Remaining — `gg server` env injection/attach, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders → then A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
 15. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
 16. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 
