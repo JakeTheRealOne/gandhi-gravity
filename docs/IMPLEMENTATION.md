@@ -327,6 +327,25 @@ This file records what has actually been implemented, the decisions behind it, a
 * `gg models sync`/all model subcommands mutate `models.json` without cross-process locking (existing last-writer-wins shortcut).
 * Not implemented yet: `gg acp`, TUI/Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`, `gg relay`, `gg remote-control`, `gg agents`, `gg install`, `gg update`, `gg changelog`, `gg mic-serve`, and the remaining startup flags (`--mode`, `--effort`, `--thinking-budget`, `--context-size`, `--auto-compact`, `--max-spend`, `--json-schema`, `--settings`, etc.).
 
+### PRD-MOD-004 + PRD-MOD-002 — Auto Complexity Routing & Local GPU Concurrency Governor (2026-12-23, commit `33bac89`)
+
+**Shipped:**
+* `packages/daemon/agent.go` — `resolveModel`/`selectAutoProfile` now take the prompt + offline flag and classify Auto turns (`classifyPromptSlot`, deterministic keyword/length heuristic, no regex/network); local provider calls acquire the governor around `Chat`.
+* `packages/daemon/gpu_governor.go` — exported `LocalGPUGovernor` (`NewLocalGPUGovernor`, `Acquire(ctx)`, `Release`) FIFO channel semaphore; process-wide default governor shared by agents without an override.
+* `packages/daemon/auto_router_test.go`, `gpu_governor_test.go` — slot selection and concurrency/cancel tests.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Auto selection order:** (1) `offline` → `localPrivate` slot if it names a local provider, else first configured slot whose profile adapter is local, else legacy fallback so a purely-cloud config still returns `ErrOfflineBlocked`; (2) reasoning signals → `reasoning` slot; (3) coding signals → `coding` slot; (4) fast signals → `fast` slot; (5) no signal or chosen slot empty → exact legacy order (`fallbackOrder`, then `fast`, `coding`, `reasoning`, `localPrivate`). Attribution `Auto -> <profile id>` and conversation model `"auto"` unchanged.
+* **Heuristic:** reasoning words (`why`, `debug`, traceback/panic, architecture/design, prove/algorithm, concurrency/deadlock/race, audit/analyze) + phrases (stack trace, root cause, security audit/review, race condition); coding tokens (backticks, paths with `/`, known file extensions, `()`, snake_case) + words (fix/implement/refactor/test/compile/build/function/bug/patch/diff/code/…); fast if ≤80 runes or ≤12 words, or greeting/translate/format/title. No config schema change.
+* **Governor:** `AgentOptions.LocalMaxConcurrency`: `<0` → `ErrInvalidInput`; `0` → process-wide shared default capacity `1`; `1..32` → dedicated governor; `>32` → clamped to 32. Only calls whose resolved profile adapter is local (`ollama`, `lmstudio`, `vllm`, `litert-lm`) acquire a slot; `Acquire` blocks FIFO and returns `ctx.Err()` on cancellation; release runs on the same iteration after `Chat` returns (including errors). Non-local providers never touch the local governor.
+
+**Tests:** `auto_router_test.go` covers reasoning/coding/fast/offline-local slot selection with four configured slots, offline fallback to another local slot, empty chosen-slot legacy fallback, and all-cloud offline `ErrOfflineBlocked`; `gpu_governor_test.go` covers max=1 serialization, max=2 overlap, cancelled waiter, cloud call unaffected while local slot busy, and option validation/clamping. Existing auto fallback test uses a neutral long prompt to exercise legacy order.
+
+**Deferred / follow-ups / shortcuts:**
+* Heuristic is keyword/length based; it does not yet use transcript token length, slash commands, tool/diff presence, or error-stack context beyond prompt text; `openrouter/auto` delegation and `Orchestrator` are still unimplemented.
+* Governor is per-process only (no cross-process local GPU coordination); the default shared governor is not injected from `settings.json` `localMaxConcurrency`, `GG_LOCAL_MAX_CONCURRENCY`, or CLI flags yet; explicit `LocalMaxConcurrency > 0` creates a per-agent governor rather than a shared one.
+* `Chat` panic would not return the slot (no `defer` release); streaming/cancellation semantics of local requests are unchanged otherwise.
+
 ---
 
 ## 3. Conventions for New Slices
@@ -346,4 +365,5 @@ This file records what has actually been implemented, the decisions behind it, a
 6. ~~CLI headless `gg -p` + provider tool-calling / agent turn loop~~ — done (commit `ff14703`).
 7. ~~Workspace Trust (Restricted Mode) + OS kernel sandboxing (PRD-SEC-002)~~ — done (commit `deb26a3`).
 8. ~~`gg server` + CLI management commands (`gg models`, `gg cost`, `gg checkpoints`, `gg conversations`, `-c` resume)~~ — done (`f5e7bea`); daemon attachment/env injection still deferred.
-9. Agent governance: context/compaction policy (PRD-MOD-003), `Auto` router complexity routing + local GPU concurrency governor (PRD-MOD-002/004), spend circuit breakers (PRD-OSS-005), then remaining CLI surfaces (`gg acp`, TUI, Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`) and UI theme tokens + CMP primitives / desktop / web-remote.
+9. ~~`Auto` complexity routing + local GPU concurrency governor (PRD-MOD-002/004)~~ — done (`33bac89`, heuristic + per-process governor; settings/CLI wiring deferred).
+10. Agent governance remaining: context/compaction policy (PRD-MOD-003), spend circuit breakers (PRD-OSS-005), then remaining CLI surfaces (`gg acp`, TUI, Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`) and UI theme tokens + CMP primitives / desktop / web-remote.
