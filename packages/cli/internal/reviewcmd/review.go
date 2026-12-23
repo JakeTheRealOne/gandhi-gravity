@@ -24,8 +24,8 @@ const usageText = `Usage: gg review [path] [--branch <base>] [--model <id>] [--j
   --branch <base>   Diff against base branch (base...HEAD).
   --model <id>      Model profile (default: autoRouter.fast).
   --json            Print the structured finding report JSON (FSD §7.4).
-  --fix             Apply non-breaking fixes (not implemented yet).
-  --stack           Stacked-branch review (not implemented yet).
+  --fix             Apply non-breaking suggested replacements through the permission gate.
+  --stack           Review each commit in base..HEAD sequentially (stacked branches).
 `
 
 func Run(args []string, mode string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -87,14 +87,7 @@ func Run(args []string, mode string, cwd string, stdin io.Reader, stdout, stderr
 	if len(positional) == 1 {
 		pathArg = positional[0]
 	}
-	if stack {
-		fmt.Fprintf(stderr, "gg %s: --stack is not implemented yet\n", mode)
-		return 2
-	}
-	if fix {
-		fmt.Fprintf(stderr, "gg %s: --fix is not implemented yet\n", mode)
-		return 2
-	}
+
 	if strings.TrimSpace(cwd) == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -119,13 +112,35 @@ func Run(args []string, mode string, cwd string, stdin io.Reader, stdout, stderr
 	}
 	report, err := daemon.RunReview(context.Background(), daemon.ReviewOptions{
 		Chat: v, Registry: reg, ModelID: modelID,
-	}, daemon.ReviewTarget{Mode: mode, Workspace: cwd, BaseBranch: baseBranch, Path: pathArg})
+	}, daemon.ReviewTarget{Mode: mode, Workspace: cwd, BaseBranch: baseBranch, Path: pathArg, Stack: stack})
 	if err != nil {
 		fmt.Fprintf(stderr, "gg %s: %v\n", mode, err)
 		if errors.Is(err, daemon.ErrReviewTarget) || errors.Is(err, daemon.ErrInvalidInput) {
 			return 2
 		}
 		return 1
+	}
+	var applied []string
+	var fixSkipped []daemon.ReviewFixSkip
+	if fix {
+		applied, fixSkipped, err = applyReviewFixes(cwd, report)
+		if err != nil {
+			fmt.Fprintf(stderr, "gg %s: --fix: %v\n", mode, err)
+			return 1
+		}
+	}
+	fixSummary := func(w io.Writer) {
+		if !fix {
+			return
+		}
+		fmt.Fprintf(w, "Applied %d fix(es), skipped %d.\n", len(applied), len(fixSkipped))
+		for _, sk := range fixSkipped {
+			label := sk.File
+			if sk.FindingID != "" {
+				label = sk.FindingID + " " + label
+			}
+			fmt.Fprintf(w, "  skipped %s: %s\n", label, sk.Reason)
+		}
 	}
 	if asJSON {
 		data, err := json.MarshalIndent(report, "", "  ")
@@ -134,11 +149,13 @@ func Run(args []string, mode string, cwd string, stdin io.Reader, stdout, stderr
 			return 1
 		}
 		fmt.Fprintln(stdout, string(data))
+		fixSummary(stderr)
 		return 0
 	}
 	fmt.Fprintf(stdout, "%s: %s\n", report.Mode, report.Summary)
 	if len(report.Findings) == 0 {
 		fmt.Fprintln(stdout, "No findings.")
+		fixSummary(stdout)
 		return 0
 	}
 	for _, f := range report.Findings {
@@ -157,5 +174,67 @@ func Run(args []string, mode string, cwd string, stdin io.Reader, stdout, stderr
 			fmt.Fprintf(stdout, "  suggested replacement:\n%s\n", f.SuggestedReplacement)
 		}
 	}
+	fixSummary(stdout)
 	return 0
+}
+
+// applyReviewFixes applies suggested replacements through the permission-gated
+// edit_file tool, honoring settings toolPermission/agentMode.
+func applyReviewFixes(cwd string, report daemon.ReviewReport) ([]string, []daemon.ReviewFixSkip, error) {
+	edits, buildSkipped, err := daemon.BuildReviewFixEdits(cwd, report)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(edits) == 0 {
+		return nil, buildSkipped, nil
+	}
+	settingsFile, err := daemon.OpenCLISettings(daemon.CLISettingsOptions{})
+	if err != nil {
+		return nil, nil, err
+	}
+	settings, err := settingsFile.Load()
+	if err != nil {
+		return nil, nil, err
+	}
+	trust, err := daemon.OpenWorkspaceTrust(daemon.WorkspaceTrustOptions{})
+	if err != nil {
+		return nil, nil, err
+	}
+	perms, err := daemon.NewPermissionEngine(cwd, daemon.PermissionEngineOptions{Trust: trust})
+	if err != nil {
+		return nil, nil, err
+	}
+	agentMode := strings.ToLower(strings.TrimSpace(settings.AgentMode))
+	if agentMode == "" {
+		agentMode = "default"
+	}
+	preset := strings.ToLower(strings.TrimSpace(settings.ToolPermission))
+	if preset == "" {
+		preset = "request-review"
+	}
+	planOnly := agentMode == "plan"
+	var approver daemon.PermissionApprover
+	if preset != "request-review" || agentMode != "default" || planOnly {
+		approver = func(_ context.Context, _ daemon.PermissionRequest, d daemon.Decision) (bool, error) {
+			if preset == "strict" {
+				return false, nil
+			}
+			if preset == "always-proceed" {
+				return true, nil
+			}
+			switch agentMode {
+			case "accept-edits":
+				return d.Action == "write_file", nil
+			}
+			return false, nil
+		}
+	}
+	ex, err := daemon.NewToolExecutor(daemon.ToolExecutorOptions{
+		Workspace: cwd, Permissions: perms, Approver: approver, Shell: "auto", PlanOnly: planOnly,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	applied, skipped := daemon.ApplyReviewFixEdits(ex, edits)
+	return applied, append(buildSkipped, skipped...), nil
 }

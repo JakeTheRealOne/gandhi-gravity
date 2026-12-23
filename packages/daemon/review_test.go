@@ -181,3 +181,72 @@ func TestReviewValidationErrors(t *testing.T) {
 		t.Fatalf("mode mismatch err=%v", err)
 	}
 }
+
+func TestReviewStackAndFixEdits(t *testing.T) {
+	repo, initial := setupReviewRepo(t)
+	runGitTest(t, repo, "commit", "-qam", "change app")
+	if err := os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\n\nvar X = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "add", "other.go")
+	runGitTest(t, repo, "commit", "-qm", "change other")
+	finding := map[string]any{"id": "REV-001", "severity": "low", "category": "logic", "file": "app.go", "startLine": 3, "endLine": 3, "title": "t", "explanation": "e"}
+	fake := &fakeChat{responses: []vault.ChatResponse{
+		{Text: reviewJSON(t, "review", "first summary", []map[string]any{finding}), Provider: "openai"},
+		{Text: reviewJSON(t, "review", "second summary", []map[string]any{finding}), Provider: "openai"},
+	}}
+	rep, err := RunReview(context.Background(), ReviewOptions{Chat: fake, Registry: reviewRegistry(t), ModelID: "openai/review-model"}, ReviewTarget{Mode: ReviewModeReview, Workspace: repo, BaseBranch: initial, Stack: true})
+	if err != nil {
+		t.Fatalf("stack review: %v", err)
+	}
+	if len(fake.requests) != 2 || len(rep.Findings) != 2 || rep.Findings[0].ID == rep.Findings[1].ID {
+		t.Fatalf("stack rep=%+v reqs=%d", rep, len(fake.requests))
+	}
+	if !strings.Contains(fake.requests[0].Messages[1].Content, "commit 1 of 2") || !strings.Contains(fake.requests[1].Messages[1].Content, "commit 2 of 2") ||
+		!strings.Contains(fake.requests[1].Messages[1].Content, "first summary") {
+		t.Fatalf("stack context missing: %+v", fake.requests)
+	}
+	if !strings.Contains(rep.Summary, "first summary") || !strings.Contains(rep.Summary, "second summary") {
+		t.Fatalf("stack summary = %q", rep.Summary)
+	}
+}
+
+func TestBuildAndApplyReviewFixEdits(t *testing.T) {
+	ws := t.TempDir()
+	content := "line1\r\nline2\r\nline3\r\nline4\r\n"
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report := ReviewReport{Mode: "review", Summary: "s", Findings: []ReviewFinding{
+		{ID: "F1", Severity: "low", Category: "logic", File: "a.txt", StartLine: 1, EndLine: 1, Title: "t", Explanation: "e", SuggestedReplacement: "NEW1"},
+		{ID: "F2", Severity: "low", Category: "logic", File: "a.txt", StartLine: 3, EndLine: 3, Title: "t", Explanation: "e", SuggestedReplacement: "NEW3\n"},
+		{ID: "F3", Severity: "low", Category: "logic", File: "a.txt", StartLine: 3, EndLine: 4, Title: "t", Explanation: "e", SuggestedReplacement: "OVERLAP"},
+		{ID: "F4", Severity: "low", Category: "logic", File: "a.txt", StartLine: 9, EndLine: 9, Title: "t", Explanation: "e", SuggestedReplacement: "OOB"},
+		{ID: "F5", Severity: "low", Category: "logic", File: "a.txt", StartLine: 1, EndLine: 1, Title: "t", Explanation: "e", SuggestedReplacement: "line1"},
+		{ID: "F6", Severity: "low", Category: "logic", File: "a.txt", StartLine: 2, EndLine: 2, Title: "t", Explanation: "e"},
+	}}
+	edits, skipped, err := BuildReviewFixEdits(ws, report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edits) != 2 || edits[0].FindingID != "F2" || edits[0].NewText != "NEW3" || edits[1].FindingID != "F1" || edits[1].OldText != "line1" {
+		t.Fatalf("edits = %+v", edits)
+	}
+	if len(skipped) != 3 {
+		t.Fatalf("skipped = %+v", skipped)
+	}
+	eng, _ := newTestPermissionEngine(t, ws)
+	approveAll := func(context.Context, PermissionRequest, Decision) (bool, error) { return true, nil }
+	ex, err := NewToolExecutor(ToolExecutorOptions{Workspace: ws, Permissions: eng, Approver: approveAll})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, skipped2 := ApplyReviewFixEdits(ex, edits)
+	if len(applied) != 2 || len(skipped2) != 0 {
+		t.Fatalf("applied=%v skipped=%+v", applied, skipped2)
+	}
+	got, _ := os.ReadFile(filepath.Join(ws, "a.txt"))
+	if string(got) != "NEW1\r\nline2\r\nNEW3\r\nline4\r\n" {
+		t.Fatalf("fixed content = %q", got)
+	}
+}

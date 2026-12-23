@@ -76,8 +76,9 @@ type ReviewReport struct {
 type ReviewTarget struct {
 	Mode       string // ReviewModeReview or ReviewModeSecurity
 	Workspace  string
-	BaseBranch string // --branch: diff against base...HEAD
+	BaseBranch string // --branch: diff against base...HEAD (or stack base with Stack)
 	Path       string // optional path/dir inside workspace
+	Stack      bool   // review commits base..HEAD sequentially (stacked branches)
 }
 
 type ReviewOptions struct {
@@ -128,6 +129,28 @@ func validBranchRef(base string) bool {
 	return !strings.Contains(b, "..")
 }
 
+func reviewPathArg(workspaceAbs, rawPath string) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return "", nil
+	}
+	p := strings.TrimSpace(rawPath)
+	if strings.ContainsRune(p, 0) || hasControlChars(p) {
+		return "", fmt.Errorf("%w: invalid path", ErrReviewTarget)
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(workspaceAbs, p)
+	}
+	ap, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid path", ErrReviewTarget)
+	}
+	rel, err := filepath.Rel(workspaceAbs, ap)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: path must stay inside the workspace", ErrReviewTarget)
+	}
+	return filepath.ToSlash(rel), nil
+}
+
 // GatherReviewDiff returns the git diff for the target scope, truncated to
 // maxReviewDiffBytes. Untracked files and stacked branches are not included.
 func GatherReviewDiff(target ReviewTarget) (string, error) {
@@ -142,24 +165,9 @@ func GatherReviewDiff(target ReviewTarget) (string, error) {
 	if _, _, err := runReviewGit(abs, "rev-parse", "--is-inside-work-tree"); err != nil {
 		return "", fmt.Errorf("%w: not a git repository", ErrReviewTarget)
 	}
-	pathArg := ""
-	if strings.TrimSpace(target.Path) != "" {
-		p := strings.TrimSpace(target.Path)
-		if strings.ContainsRune(p, 0) || hasControlChars(p) {
-			return "", fmt.Errorf("%w: invalid path", ErrReviewTarget)
-		}
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(abs, p)
-		}
-		ap, err := filepath.Abs(p)
-		if err != nil {
-			return "", fmt.Errorf("%w: invalid path", ErrReviewTarget)
-		}
-		rel, err := filepath.Rel(abs, ap)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return "", fmt.Errorf("%w: path must stay inside the workspace", ErrReviewTarget)
-		}
-		pathArg = filepath.ToSlash(rel)
+	pathArg, err := reviewPathArg(abs, target.Path)
+	if err != nil {
+		return "", err
 	}
 	base := strings.TrimSpace(target.BaseBranch)
 	if base != "" && !validBranchRef(base) {
@@ -208,6 +216,97 @@ func truncateReviewDiff(diff string) string {
 	return diff[:cut] + "\n[review diff truncated at 400 KiB]\n"
 }
 
+type reviewStackCommit struct {
+	Commit string
+	Short  string
+	Diff   string
+}
+
+func resolveStackBase(workspaceAbs, base string) (string, error) {
+	if strings.TrimSpace(base) != "" {
+		if !validBranchRef(base) {
+			return "", fmt.Errorf("%w: invalid stack base branch", ErrReviewTarget)
+		}
+		if _, _, err := runReviewGit(workspaceAbs, "rev-parse", "--verify", "--quiet", base+"^{commit}"); err != nil {
+			return "", fmt.Errorf("%w: unknown stack base %q", ErrReviewTarget, base)
+		}
+		if _, _, err := runReviewGit(workspaceAbs, "merge-base", "HEAD", base); err != nil {
+			return "", fmt.Errorf("%w: no merge base with %q", ErrReviewTarget, base)
+		}
+		mb, _, err := runReviewGit(workspaceAbs, "merge-base", "HEAD", base)
+		if err != nil {
+			return "", fmt.Errorf("%w: no merge base with %q", ErrReviewTarget, base)
+		}
+		return strings.TrimSpace(string(mb)), nil
+	}
+	for _, cand := range []string{"main", "master", "origin/main", "origin/master"} {
+		if _, _, err := runReviewGit(workspaceAbs, "rev-parse", "--verify", "--quiet", cand+"^{commit}"); err != nil {
+			continue
+		}
+		out, _, err := runReviewGit(workspaceAbs, "merge-base", "HEAD", cand)
+		if err == nil && strings.TrimSpace(string(out)) != "" {
+			return strings.TrimSpace(string(out)), nil
+		}
+	}
+	return "", fmt.Errorf("%w: cannot determine stacked-branch base; pass --branch <base>", ErrReviewTarget)
+}
+
+// GatherStackDiffs returns diffs for each commit in the stack, oldest first.
+func GatherStackDiffs(target ReviewTarget) ([]reviewStackCommit, error) {
+	ws := strings.TrimSpace(target.Workspace)
+	if ws == "" {
+		return nil, fmt.Errorf("%w: workspace is required", ErrReviewTarget)
+	}
+	abs, err := filepath.Abs(ws)
+	if err != nil {
+		return nil, fmt.Errorf("%w: workspace", ErrReviewTarget)
+	}
+	if _, _, err := runReviewGit(abs, "rev-parse", "--is-inside-work-tree"); err != nil {
+		return nil, fmt.Errorf("%w: not a git repository", ErrReviewTarget)
+	}
+	pathArg, err := reviewPathArg(abs, target.Path)
+	if err != nil {
+		return nil, err
+	}
+	baseCommit, err := resolveStackBase(abs, target.BaseBranch)
+	if err != nil {
+		return nil, err
+	}
+	out, _, err := runReviewGit(abs, "rev-list", "--reverse", baseCommit+"..HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("%w: list stack commits failed: %v", ErrReviewTarget, err)
+	}
+	commits := strings.Fields(strings.TrimSpace(string(out)))
+	if len(commits) == 0 {
+		return nil, nil
+	}
+	const maxStackCommits = 50
+	if len(commits) > maxStackCommits {
+		return nil, fmt.Errorf("%w: stack has %d commits (max %d)", ErrReviewTarget, len(commits), maxStackCommits)
+	}
+	var result []reviewStackCommit
+	for _, c := range commits {
+		args := []string{"show", "--format=", "--no-color", "--no-ext-diff", c}
+		if pathArg != "" {
+			args = append(args, "--", pathArg)
+		}
+		diffBytes, _, err := runReviewGit(abs, args...)
+		if err != nil {
+			return nil, fmt.Errorf("%w: show commit %s failed: %v", ErrReviewTarget, c, err)
+		}
+		diff := truncateReviewDiff(string(diffBytes))
+		if strings.TrimSpace(diff) == "" {
+			continue
+		}
+		short := c
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		result = append(result, reviewStackCommit{Commit: c, Short: short, Diff: diff})
+	}
+	return result, nil
+}
+
 // RunReview generates a structured review or security-review report from the
 // target diff using the configured model.
 func RunReview(ctx context.Context, opts ReviewOptions, target ReviewTarget) (ReviewReport, error) {
@@ -217,30 +316,98 @@ func RunReview(ctx context.Context, opts ReviewOptions, target ReviewTarget) (Re
 	if opts.Chat == nil || opts.Registry == nil {
 		return ReviewReport{}, fmt.Errorf("%w: review chat/registry not configured", ErrInvalidInput)
 	}
-	diff, err := GatherReviewDiff(target)
+	var stack []reviewStackCommit
+	var diff string
+	var err error
+	if target.Stack {
+		stack, err = GatherStackDiffs(target)
+		if err != nil {
+			return ReviewReport{}, err
+		}
+		if len(stack) == 0 {
+			return ReviewReport{Mode: target.Mode, Summary: "No changes to review.", Findings: []ReviewFinding{}}, nil
+		}
+	} else {
+		diff, err = GatherReviewDiff(target)
+		if err != nil {
+			return ReviewReport{}, err
+		}
+		if strings.TrimSpace(diff) == "" {
+			return ReviewReport{Mode: target.Mode, Summary: "No changes to review.", Findings: []ReviewFinding{}}, nil
+		}
+	}
+	profile, maxOut, err := resolveReviewModel(opts)
 	if err != nil {
 		return ReviewReport{}, err
 	}
-	if strings.TrimSpace(diff) == "" {
-		return ReviewReport{Mode: target.Mode, Summary: "No changes to review.", Findings: []ReviewFinding{}}, nil
+	system := reviewSystemPrompt
+	if target.Mode == ReviewModeSecurity {
+		system = securityReviewSystemPrompt
 	}
+	if !target.Stack {
+		return runReviewDiff(ctx, opts.Chat, profile, maxOut, system, target.Mode, diff, "")
+	}
+	var reports []ReviewReport
+	var priorSummaries []string
+	for i, c := range stack {
+		note := fmt.Sprintf("This is commit %d of %d (%s) in a stacked-branch review. Verify cross-branch contracts with earlier commits.", i+1, len(stack), c.Short)
+		if len(priorSummaries) > 0 {
+			note += " Earlier commits: " + strings.Join(priorSummaries, " | ")
+		}
+		rep, err := runReviewDiff(ctx, opts.Chat, profile, maxOut, system, target.Mode, c.Diff, note)
+		if err != nil {
+			return ReviewReport{}, fmt.Errorf("stack commit %s: %w", c.Short, err)
+		}
+		priorSummaries = append(priorSummaries, "["+c.Short+"] "+rep.Summary)
+		reports = append(reports, rep)
+	}
+	merged := ReviewReport{Mode: target.Mode}
+	seen := map[string]bool{}
+	var summaries []string
+	for i, rep := range reports {
+		summaries = append(summaries, "["+stack[i].Short+"] "+rep.Summary)
+		for _, f := range rep.Findings {
+			id := f.ID
+			if seen[id] {
+				suffix := "-" + stack[i].Short
+				base := id
+				for n := 2; seen[id]; n++ {
+					id = fmt.Sprintf("%s%s-%d", base, suffix, n)
+				}
+			}
+			f.ID = id
+			seen[id] = true
+			merged.Findings = append(merged.Findings, f)
+		}
+	}
+	merged.Summary = TruncateRunes(strings.Join(summaries, "\n"), maxReviewSummary)
+	if len(merged.Findings) > maxReviewFindings {
+		return ReviewReport{}, fmt.Errorf("%w: stack produced %d findings (max %d)", ErrReviewInvalid, len(merged.Findings), maxReviewFindings)
+	}
+	if target.Mode == ReviewModeSecurity && !strings.Contains(merged.Summary, SecurityReviewScopeFooter) {
+		merged.Summary = strings.TrimSpace(merged.Summary + "\n\n" + SecurityReviewScopeFooter)
+	}
+	return merged, nil
+}
+
+func resolveReviewModel(opts ReviewOptions) (ModelProfile, int, error) {
 	modelID := strings.TrimSpace(opts.ModelID)
 	if modelID == "" {
 		cfg, err := opts.Registry.Load()
 		if err != nil {
-			return ReviewReport{}, err
+			return ModelProfile{}, 0, err
 		}
 		modelID = strings.TrimSpace(cfg.AutoRouter.Slots["fast"])
 		if modelID == "" {
-			return ReviewReport{}, fmt.Errorf("%w: no review model configured", ErrInvalidInput)
+			return ModelProfile{}, 0, fmt.Errorf("%w: no review model configured", ErrInvalidInput)
 		}
 	}
 	profile, err := opts.Registry.Get(modelID)
 	if err != nil {
-		return ReviewReport{}, err
+		return ModelProfile{}, 0, err
 	}
 	if profile.VaultKeyID == "" {
-		return ReviewReport{}, fmt.Errorf("%w: review model %q has no vault key", ErrInvalidInput, profile.ID)
+		return ModelProfile{}, 0, fmt.Errorf("%w: review model %q has no vault key", ErrInvalidInput, profile.ID)
 	}
 	maxOut := opts.MaxOutputTokens
 	if maxOut <= 0 {
@@ -250,22 +417,26 @@ func RunReview(ctx context.Context, opts ReviewOptions, target ReviewTarget) (Re
 			maxOut = 4096
 		}
 	}
-	system := reviewSystemPrompt
-	if target.Mode == ReviewModeSecurity {
-		system = securityReviewSystemPrompt
+	return profile, maxOut, nil
+}
+
+func runReviewDiff(ctx context.Context, chat ChatClient, profile ModelProfile, maxOut int, system, mode, diff, contextNote string) (ReviewReport, error) {
+	user := "Review this git diff:\n\n" + diff
+	if contextNote != "" {
+		user = contextNote + "\n\n" + user
 	}
 	req := vault.ChatRequest{
 		Model: profile.ModelSlug,
 		Messages: []vault.ChatMessage{
 			{Role: "system", Content: system},
-			{Role: "user", Content: "Review this git diff:\n\n" + diff},
+			{Role: "user", Content: user},
 		},
 		MaxOutputTokens: maxOut,
 		Temperature:     profile.Parameters.Temperature,
 		TopP:            profile.Parameters.TopP,
 		StopSequences:   profile.Parameters.StopSequences,
 	}
-	resp, err := opts.Chat.Chat(ctx, profile.VaultKeyID, req)
+	resp, err := chat.Chat(ctx, profile.VaultKeyID, req)
 	if err != nil {
 		return ReviewReport{}, err
 	}
@@ -273,13 +444,13 @@ func RunReview(ctx context.Context, opts ReviewOptions, target ReviewTarget) (Re
 	if err != nil {
 		return ReviewReport{}, err
 	}
-	if report.Mode != target.Mode {
-		return ReviewReport{}, fmt.Errorf("%w: mode %q does not match requested %q", ErrReviewInvalid, report.Mode, target.Mode)
+	if report.Mode != mode {
+		return ReviewReport{}, fmt.Errorf("%w: mode %q does not match requested %q", ErrReviewInvalid, report.Mode, mode)
 	}
-	if err := ValidateReviewReport(report, filepath.Clean(target.Workspace)); err != nil {
+	if err := ValidateReviewReport(report, ""); err != nil {
 		return ReviewReport{}, err
 	}
-	if target.Mode == ReviewModeSecurity && !strings.Contains(report.Summary, SecurityReviewScopeFooter) {
+	if mode == ReviewModeSecurity && !strings.Contains(report.Summary, SecurityReviewScopeFooter) {
 		report.Summary = strings.TrimSpace(report.Summary + "\n\n" + SecurityReviewScopeFooter)
 	}
 	return report, nil
