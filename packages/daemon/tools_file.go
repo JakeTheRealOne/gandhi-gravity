@@ -164,9 +164,11 @@ func (e *ToolExecutor) runWriteFile(ctx context.Context, raw json.RawMessage) To
 		return toolError(err.Error())
 	}
 	data := []byte(*args.Content)
+	oldBytes, _ := os.ReadFile(path)
 	if err := writeFileAtomic(path, data); err != nil {
 		return toolError(fmt.Sprintf("write_file: %v", err))
 	}
+	e.recordFileBlame(ctx, path, string(oldBytes), string(data))
 	payload, _ := json.Marshal(writeFileOutput{Path: args.Path, BytesWritten: len(data)})
 	return ToolResult{Output: string(payload)}
 }
@@ -241,6 +243,7 @@ func (e *ToolExecutor) runEditFile(ctx context.Context, raw json.RawMessage) Too
 	if err := writeFileAtomic(path, []byte(content)); err != nil {
 		return toolError(fmt.Sprintf("edit_file: %v", err))
 	}
+	e.recordFileBlame(ctx, path, string(oldContent), content)
 	payload, _ := json.Marshal(editFileOutput{
 		Path:         args.Path,
 		EditsApplied: len(args.Edits),

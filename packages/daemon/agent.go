@@ -473,6 +473,20 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			preToolCheckpointDone = true
 		}
 		toolCtx := WithToolEnv(ctx, map[string]string{"GG_CONVERSATION_ID": convID, "GG_PROJECT_ID": conv.ProjectID})
+		effectiveEffort := effort
+		if effectiveEffort == "" && profile.Thinking.DefaultEffort != "" {
+			effectiveEffort = profile.Thinking.DefaultEffort
+		}
+		toolCtx = WithBlameContext(toolCtx, BlameContext{
+			ConversationID:    convID,
+			TurnIndex:         turnIndex,
+			ProviderID:        res.Provider,
+			ModelID:           profile.ID,
+			Effort:            effectiveEffort,
+			RoutedViaAuto:     auto,
+			UserPromptExcerpt: TruncateRunes(in.Prompt, blameMaxExcerptRunes),
+			ReasoningDigest:   TruncateRunes(resp.Reasoning, blameMaxReasonRunes),
+		})
 		results, runErr := a.tools.RunToolCalls(toolCtx, a.store, convID, calls)
 		res.ToolResults = append(res.ToolResults, results...)
 		transcriptLen += len(calls)

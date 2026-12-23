@@ -521,6 +521,31 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon` and `agentcmd`.
 
+### A5 (partial) — Agent Blame Provenance Store, File Capture, `gg blame` (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/daemon/provenance.go` — `ProvenanceStore` over `~/.gandhi-gravity/data/blame/provenance.sqlite` (`blame_hunks` table with FSD §7.3 fields, schema v1, WAL/busy_timeout via `openSQLite`). `OpenProvenance`, `RecordHunk` (validation: relative file inside workspace, line range, hash count/hex, excerpt ≤280 runes, digest ≤500 runes, field lengths/control chars), `ListHunks(filter)`, `LocateProvenance` (maps stored hunks onto current lines by normalized sha256 line-hash sequences), `CanonicalBlamePath`, `NormalizedLineHash`, `TruncateRunes`, `changedLineHunks`, `WithBlameContext` / `BlameContext`.
+* `packages/daemon/tools_file.go` + `tools.go` — `ToolExecutorOptions.Provenance`; successful `write_file`/`edit_file` record changed hunks with normalized hashes; denied/failed writes record nothing; provenance failures are best-effort and never fail the applied write.
+* `packages/daemon/agent.go` — each tool batch runs with `WithBlameContext` carrying conversation ID, turn index, provider/model, effective effort, `Auto` routing flag, prompt excerpt (≤280 runes from `TurnInput.Prompt`), and reasoning digest (≤500 runes from the response issuing the tool calls).
+* `packages/cli/internal/blamecmd` + `cmd/gg/main.go` — `gg blame <file> [--lines L1-L2] [--json]`; text blocks (file:current-range, model/provider/turn/effort/auto, prompt, reasoning, conversation/hunk) or JSON array of `LocatedHunk`.
+* `packages/cli/internal/agentcmd/agent.go` — opens the provenance store for `gg -p` runs and passes it to the tool executor.
+* Tests: `provenance_test.go` (diff hunks, store validation/filter/locate shifted lines, agent write+edit end-to-end fields/turn index, denied write skipped, direct context write), `blamecmd_test.go` (text/JSON, shifted lines, line filter, no records, errors/help).
+
+**Design decisions & invariants:**
+* Hunk diff uses an O(n·m) LCS capped at 1200 lines / 2M cells; larger files record the whole new file as one hunk (`shortcut:`).
+* Only inserted/changed new lines are recorded (deletion-only edits produce no hunk because there is no new authored line to blame).
+* Line movement is matched by whitespace-normalized line-hash sequences against current file content; `git blame --porcelain -w -C` is not invoked yet (`shortcut:`).
+* `store.agentBlame.enabled=false` does not yet disable capture; `gitNotes` is not yet written/read (`refs/notes/gandhi-blame` deferred to commit workflow).
+* Provenance DB stores prompt/reasoning excerpts locally (0600 dir/DB via SQLite); no vault secrets.
+
+**Deferred / remaining A5:**
+* Approved `run_command` shell-patch capture (workspace before/after diff).
+* `refs/notes/gandhi-blame` write/read integration + `agentBlame.enabled` gating.
+* `git blame --porcelain -w -C` coordinate mapping for rebases.
+* `/blame` slash command (A7 slash runtime), `MNU-27` provenance popover and editor gutter (UI).
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `blamecmd`, `agentcmd`. Live NeuralWatt check: `write_file` turn created `hello.py`; `gg blame hello.py` printed `hello.py:1-2 model=openai-compatible/deepseek-v4.1-flash …` with prompt/reasoning; `--lines 1-2 --json` returned the located hunk.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)
@@ -563,8 +588,9 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 11. ~~**A1:** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume~~ — done (`2888477`); monthly/token ceilings + banner remain open.
 12. ~~**A2:** context/compaction/router gaps — Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation~~ — done (`ef09f97`; `/compact` slash waits on A7).
 13. ~~**A3:** settings + flags parity~~ — done (`e043bc2`, `ab97962`); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
-14. **A4 (in progress, working tree):** done — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`, child-env injection into `run_command`. Remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders → then A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
-15. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
-16. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
+14. ~~**A4:** daemon/security gaps~~ — partial committed (`10a0ba2`, `367fd44`, `b9bc442`); remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders.
+15. **A5 (in progress, working tree):** Agent Blame provenance store, write/edit hunk capture, shifted-line matching, `gg blame` CLI. Remaining — `run_command` shell-patch capture, Git Notes sync, `git blame --porcelain` mapping, `/blame` slash, UI popover → then A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+16. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
+17. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 
 Full slice details, dependencies, and gate definitions live in `STATUS.md` §5.1–§5.5.

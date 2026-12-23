@@ -349,6 +349,11 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 	}
 	serverEnv := loadServerEnv()
+	provenance, err := daemon.OpenProvenance(daemon.ProvenanceOptions{})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	defer provenance.Close()
 	tools, err := daemon.NewToolExecutor(daemon.ToolExecutorOptions{
 		Workspace:           cwd,
 		Permissions:         perms,
@@ -358,6 +363,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		PlanOnly:            planOnly,
 		ExtraWorkspaceRoots: extraRoots,
 		ChildEnv:            serverEnv,
+		Provenance:          provenance,
 	})
 	if err != nil {
 		return fail(stderr, err)

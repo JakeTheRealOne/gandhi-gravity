@@ -74,6 +74,8 @@ type ToolExecutorOptions struct {
 	// ChildEnv is merged into run_command child environments (e.g. GG_LS_ADDRESS,
 	// GG_CSRF_TOKEN from gg server). Per-turn values come via WithToolEnv.
 	ChildEnv map[string]string
+	// Provenance records Agent Blame hunks for successful file mutations.
+	Provenance *ProvenanceStore
 }
 
 // ToolExecutor runs built-in tools gated by the permission engine and optional
@@ -89,6 +91,7 @@ type ToolExecutor struct {
 	planOnly      bool
 	extraRoots    []string
 	childEnv      map[string]string
+	provenance    *ProvenanceStore
 }
 
 func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
@@ -134,6 +137,7 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 		planOnly:      opts.PlanOnly,
 		extraRoots:    extraRoots,
 		childEnv:      copyStringMap(opts.ChildEnv),
+		provenance:    opts.Provenance,
 	}, nil
 }
 

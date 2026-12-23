@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/agentcmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/blamecmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/checkpointscmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/conversationscmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/costcmd"
@@ -42,6 +43,13 @@ func main() {
 		os.Exit(checkpointscmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "conversations":
 		os.Exit(conversationscmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "blame":
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gg: resolve working directory: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(blamecmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "local":
 		os.Exit(localcmd.Run(args[1:], os.Stdout, os.Stderr))
 	case args[0] == "cost" || args[0] == "usage":
@@ -79,6 +87,7 @@ Usage:
   gg cost [--session <id> | --today | --month] [--json]      (alias: usage)
   gg checkpoints <list | diff <id> | restore <id> [--code-only|--chat-only] | gc>
   gg conversations <list | clean | compact>
+  gg blame <file> [--lines L1-L2] [--json]
   gg local <status | discover> [--json]
   gg help
 
