@@ -198,3 +198,87 @@ func TestLoadPinnedGlobalRules(t *testing.T) {
 		t.Fatal("truncated rules are not valid UTF-8")
 	}
 }
+
+func TestCLISettingsExtendedKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	raw := `{"agentMode":"plan","toolPermission":"proceed-in-sandbox","artifactReviewPolicy":"ask","enableTerminalSandbox":true,"allowNonWorkspaceAccess":true,"shell":"pwsh","offlineMode":true,"model":"openai/fast","localMaxConcurrency":3,"orchestrator":{"planner":"openai/big","executor":"ollama/small"},"checkpoints":{"enabled":false,"maxCount":50,"retentionDays":7},"agentBlame":{"enabled":true,"gitNotes":true},"sandboxProxy":"http://127.0.0.1:8080"}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := OpenCLISettings(CLISettingsOptions{Path: path})
+	s, err := f.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.AgentMode != "plan" || s.ToolPermission != "proceed-in-sandbox" || !s.EnableTerminalSandbox ||
+		!s.AllowNonWorkspace || s.Shell != "pwsh" || !s.OfflineMode || s.Model != "openai/fast" ||
+		s.LocalMaxConcurrency != 3 || s.Orchestrator.Planner != "openai/big" || s.Orchestrator.Executor != "ollama/small" ||
+		s.Checkpoints.CheckpointEnabled() || s.Checkpoints.MaxCount != 50 || s.Checkpoints.RetentionDays != 7 ||
+		!s.AgentBlame.GitNotes || s.SandboxProxy != "http://127.0.0.1:8080" {
+		t.Fatalf("loaded = %+v", s)
+	}
+	// Defaults: checkpoints/blame enabled when key absent.
+	missing, _ := OpenCLISettings(CLISettingsOptions{Path: filepath.Join(dir, "missing.json")})
+	ms, err := missing.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ms.Checkpoints.CheckpointEnabled() || !(ms.AgentBlame.Enabled == nil || *ms.AgentBlame.Enabled) {
+		t.Fatalf("defaults = %+v", ms)
+	}
+	cases := []struct{ name, raw string }{
+		{"bad agentMode", `{"agentMode":"turbo"}`},
+		{"bad toolPermission", `{"toolPermission":"yolo"}`},
+		{"bad shell type", `{"shell":123}`},
+		{"shell control", `{"shell":"pwsh\n"}`},
+		{"model whitespace", `{"model":"bad model"}`},
+		{"concurrency high", `{"localMaxConcurrency":33}`},
+		{"concurrency low", `{"localMaxConcurrency":-1}`},
+		{"checkpoint max", `{"checkpoints":{"maxCount":10001}}`},
+		{"retention max", `{"checkpoints":{"retentionDays":3651}}`},
+		{"planner whitespace", `{"orchestrator":{"planner":"a b"}}`},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".json")
+		if err := os.WriteFile(p, []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, _ := OpenCLISettings(CLISettingsOptions{Path: p})
+		if _, err := f.Load(); !errors.Is(err, ErrInvalidInput) && !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: err=%v", tc.name, err)
+		}
+	}
+}
+
+func TestPermissionEngineReadsCLISettingsGlobalPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	cliDir := filepath.Join(home, ".gandhi-gravity", "cli")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "settings.json"), []byte(`{"permissions":{"allow":["command(echo hi)"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy config/settings.json is no longer the global rule source.
+	cfgDir := filepath.Join(home, ".gandhi-gravity", "config")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"permissions":{"deny":["command(echo hi)"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewPermissionEngine(t.TempDir(), PermissionEngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := eng.Evaluate(PermissionRequest{Action: "command", Target: "echo hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Effect != PermissionAllow || d.Scope != "global" {
+		t.Fatalf("decision = %+v", d)
+	}
+}

@@ -132,6 +132,10 @@ func (e *headlessEnv) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case userText == "read note" || userText == "deny read":
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}],`+usage+`}`)
+	case userText == "structured":
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}"},"finish_reason":"stop"}],`+usage+`}`)
+	case userText == "write note":
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"note.txt\",\"content\":\"new\"}"}}]},"finish_reason":"tool_calls"}],`+usage+`}`)
 	case userText == "slow":
 		time.Sleep(300 * time.Millisecond)
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"slow answer"},"finish_reason":"stop"}],`+usage+`}`)
@@ -623,5 +627,115 @@ func TestPromptCompactionChoice(t *testing.T) {
 				t.Fatalf("prompt=%q", out.String())
 			}
 		})
+	}
+}
+
+func TestHeadlessA3FlagsAndSettings(t *testing.T) {
+	env := setupHeadless(t)
+	usageErr := [][]string{
+		{"-p", "hi", "--effort", "extreme"},
+		{"-p", "hi", "--mode", "turbo"},
+		{"-p", "hi", "--thinking-budget", "-1"},
+		{"-p", "hi", "--project", "x", "--new-project"},
+		{"-p", "hi", "--json-schema", "not json"},
+		{"-p", "hi", "--json-schema", `[1]`},
+		{"-p", "hi", "--settings", `{"agentMode":"nope"}`},
+	}
+	for _, args := range usageErr {
+		if code, _, errOut := runHeadless(t, env.ws, args...); code != 2 {
+			t.Fatalf("%v exit=%d stderr=%q", args, code, errOut)
+		}
+	}
+
+	// Inline --settings supplies the default model for this session.
+	code, out, errOut := runHeadless(t, env.ws, "-p", "hello", "--settings", `{"model":"openai/test-model"}`)
+	if code != 0 || out != "hello json\n" {
+		t.Fatalf("inline settings exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+
+	// --settings from a file: offlineMode blocks the cloud model.
+	settingsPath := filepath.Join(t.TempDir(), "override.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"offlineMode":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model", "--settings", settingsPath); code != 1 || !strings.Contains(errOut, "offline mode blocks") {
+		t.Fatalf("offline settings exit=%d stderr=%q", code, errOut)
+	}
+
+	// Plan mode via settings blocks mutating tools and approves read-only tools.
+	if code, out, errOut := runHeadless(t, env.ws, "-p", "write note", "--model", "openai/test-model", "--settings", `{"agentMode":"plan"}`); code != 0 || out != "denied final\n" {
+		t.Fatalf("plan write exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	env.mu.Lock()
+	msgs := append([]string(nil), env.toolMs...)
+	env.mu.Unlock()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "plan mode") {
+		t.Fatalf("plan tool result = %q", msgs)
+	}
+	code, out, errOut = runHeadless(t, env.ws, "-p", "deny read", "--model", "openai/test-model", "--settings", `{"agentMode":"plan"}`)
+	if code != 0 || out != "final answer\n" {
+		t.Fatalf("plan read exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+
+	// strict toolPermission denies Ask even with --dangerously-skip-permissions.
+	code, out, errOut = runHeadless(t, env.ws, "-p", "deny read", "--model", "openai/test-model", "--settings", `{"toolPermission":"strict"}`, "--dangerously-skip-permissions")
+	if code != 0 || out != "denied final\n" {
+		t.Fatalf("strict exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	// always-proceed approves Ask without the skip flag.
+	code, out, errOut = runHeadless(t, env.ws, "-p", "read note", "--model", "openai/test-model", "--settings", `{"toolPermission":"always-proceed"}`)
+	if code != 0 || out != "final answer\n" {
+		t.Fatalf("always-proceed exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+
+	// --json-schema validates the reply and rejects non-conforming text.
+	schema := `{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}},"additionalProperties":false}`
+	code, out, errOut = runHeadless(t, env.ws, "-p", "structured", "--model", "openai/test-model", "--json-schema", schema)
+	if code != 0 || strings.TrimSpace(out) != `{"ok":true}` {
+		t.Fatalf("json-schema ok exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	code, _, errOut = runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--json-schema", schema)
+	if code != 1 || !strings.Contains(errOut, "does not match --json-schema") {
+		t.Fatalf("json-schema mismatch exit=%d stderr=%q", code, errOut)
+	}
+
+	// checkpoints.enabled=false skips checkpoint creation.
+	code, out, errOut = runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--output-format", "json", "--settings", `{"checkpoints":{"enabled":false}}`)
+	if code != 0 {
+		t.Fatalf("no checkpoints exit=%d stderr=%q", code, errOut)
+	}
+	var parsed daemon.TurnResult
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("json: %v", err)
+	}
+	if len(parsed.Checkpoints) != 0 {
+		t.Fatalf("checkpoints = %v", parsed.Checkpoints)
+	}
+
+	// --new-project binds a new conversation to a created project.
+	code, out, errOut = runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--new-project", "--output-format", "json")
+	if code != 0 {
+		t.Fatalf("new-project exit=%d stderr=%q", code, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("json: %v", err)
+	}
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	conv, err := store.GetConversation(parsed.ConversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conv.ProjectID == "" {
+		t.Fatal("conversation has no project id")
+	}
+	if _, err := store.GetProject(conv.ProjectID); err != nil {
+		t.Fatalf("project missing: %v", err)
+	}
+	if strings.Contains(out+errOut, testSecret) {
+		t.Fatal("secret leaked")
 	}
 }

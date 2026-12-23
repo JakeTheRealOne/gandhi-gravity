@@ -105,7 +105,8 @@ func NewPermissionEngine(workspaceRoot string, opts PermissionEngineOptions) (*P
 		if err != nil {
 			return nil, fmt.Errorf("permissions: resolve home directory: %w", err)
 		}
-		globalPath = filepath.Join(home, ".gandhi-gravity", "config", "settings.json")
+		// FSD §5.2 places the `permissions` key in the CLI settings file.
+		globalPath = filepath.Join(home, ".gandhi-gravity", "cli", "settings.json")
 	}
 	projectPath := strings.TrimSpace(opts.ProjectSettingsPath)
 	if projectPath == "" {

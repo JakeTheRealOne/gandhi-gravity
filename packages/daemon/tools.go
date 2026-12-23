@@ -67,6 +67,7 @@ type ToolExecutorOptions struct {
 	ShellResolver ShellResolverOptions
 	Sandbox       *Sandbox
 	Now           func() time.Time
+	PlanOnly      bool // session mode "plan": deny all mutating tools
 }
 
 // ToolExecutor runs built-in tools gated by the permission engine and optional
@@ -79,6 +80,7 @@ type ToolExecutor struct {
 	shellResolver ShellResolverOptions
 	sandbox       *Sandbox
 	now           func() time.Time
+	planOnly      bool
 }
 
 func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
@@ -109,6 +111,7 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 		shellResolver: opts.ShellResolver,
 		sandbox:       opts.Sandbox,
 		now:           now,
+		planOnly:      opts.PlanOnly,
 	}, nil
 }
 
@@ -134,6 +137,13 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolCall) ToolResult {
 	}
 	name := strings.TrimSpace(call.Name)
 	var res ToolResult
+	if e.planOnly && mutatingTool(name) {
+		res = toolError(fmt.Sprintf("plan mode: %s is blocked in read-only planning mode", name))
+		res.CallID = call.ID
+		res.Name = call.Name
+		res.Denied = true
+		return res
+	}
 	switch name {
 	case "read_file":
 		res = e.runReadFile(ctx, call.Arguments)

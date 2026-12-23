@@ -130,6 +130,12 @@ type TurnInput struct {
 	Prompt         string
 	Model          string // profile ID, "auto", or empty (conversation default / auto)
 	Offline        bool
+	// ReasoningEffort overrides the profile's reasoning effort for this turn
+	// (FSD --effort): minimal|low|medium|high|xhigh|max.
+	ReasoningEffort string
+	// ThinkingBudgetTokens overrides the profile's thinking budget for this turn
+	// (FSD --thinking-budget). Non-nil 0 disables thinking; >0 sets the budget.
+	ThinkingBudgetTokens *int
 }
 
 type TurnResult struct {
@@ -158,6 +164,13 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	}
 	if in.Prompt == "" || len(in.Prompt) > maxTranscriptText || !utf8.ValidString(in.Prompt) || strings.TrimSpace(in.Prompt) == "" {
 		return TurnResult{}, fmt.Errorf("%w: prompt must be non-empty UTF-8", ErrInvalidInput)
+	}
+	effort := strings.ToLower(strings.TrimSpace(in.ReasoningEffort))
+	if effort != "" && effort != "minimal" && effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max" {
+		return TurnResult{}, fmt.Errorf("%w: effort must be minimal, low, medium, high, xhigh, or max", ErrInvalidInput)
+	}
+	if in.ThinkingBudgetTokens != nil && (*in.ThinkingBudgetTokens < 0 || *in.ThinkingBudgetTokens > 1_000_000) {
+		return TurnResult{}, fmt.Errorf("%w: thinking budget must be 0-1000000", ErrInvalidInput)
 	}
 	var conv Conversation
 	convID := strings.TrimSpace(in.ConversationID)
@@ -191,6 +204,15 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	profile, auto, err := a.resolveModelWithContext(requested, in.Prompt, in.Offline, routeCtx)
 	if err != nil {
 		return TurnResult{}, err
+	}
+	if in.ThinkingBudgetTokens != nil && *in.ThinkingBudgetTokens > 0 {
+		maxOut := int(profile.MaxOutputTokens)
+		if maxOut <= 0 {
+			maxOut = agentDefaultMaxOutput
+		}
+		if *in.ThinkingBudgetTokens >= maxOut {
+			return TurnResult{}, fmt.Errorf("%w: thinking budget must be less than max output tokens (%d)", ErrInvalidInput, maxOut)
+		}
 	}
 	if in.Offline {
 		if !isLocalProvider(profile.ProviderAdapter) {
@@ -361,7 +383,7 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 		if pause != nil {
 			return res, pause
 		}
-		req := buildAgentChatRequest(profile, messages, toolDefs)
+		req := buildAgentChatRequest(profile, messages, toolDefs, effort, in.ThinkingBudgetTokens)
 		var resp vault.ChatResponse
 		var err error
 		if isLocalProvider(profile.ProviderAdapter) {
@@ -893,7 +915,7 @@ func isLoopbackURL(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func buildAgentChatRequest(profile ModelProfile, messages []vault.ChatMessage, tools []vault.ToolDefinition) vault.ChatRequest {
+func buildAgentChatRequest(profile ModelProfile, messages []vault.ChatMessage, tools []vault.ToolDefinition, effortOverride string, budgetOverride *int) vault.ChatRequest {
 	maxOut := int(profile.MaxOutputTokens)
 	if maxOut <= 0 {
 		maxOut = agentDefaultMaxOutput
@@ -915,6 +937,17 @@ func buildAgentChatRequest(profile ModelProfile, messages []vault.ChatMessage, t
 	case "token_budget":
 		if profile.Thinking.BudgetTokens > 0 && profile.Thinking.BudgetTokens < maxOut {
 			req.ThinkingBudgetTokens = profile.Thinking.BudgetTokens
+		}
+	}
+	if effortOverride != "" {
+		req.ReasoningEffort = effortOverride
+	}
+	if budgetOverride != nil {
+		if *budgetOverride == 0 {
+			req.ReasoningEffort = ""
+			req.ThinkingBudgetTokens = 0
+		} else {
+			req.ThinkingBudgetTokens = *budgetOverride
 		}
 	}
 	return req

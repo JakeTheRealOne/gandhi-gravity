@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,13 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --context-size <tokens>         Override the effective context ceiling (0 = use model profile).
   --auto-compact <85%|ask|off>    Compaction policy (default from settings.json: auto at 85%; ask prompts on a TTY, otherwise pauses).
   --max-spend <usd>               Ephemeral hard-pause session spend cap in USD (0 = off).
+  --mode <mode>                   Session mode: default, accept-edits, auto, plan (default from settings.json).
+  --effort <level>                Reasoning effort override: minimal, low, medium, high, xhigh, max.
+  --thinking-budget <tokens>      Thinking token budget override (0 = off).
+  --settings <json|path>          Ephemeral settings.json override (inline JSON object or file path).
+  --project <id>                  Bind a new conversation to an existing project.
+  --new-project                   Create a project for the current workspace and bind to it.
+  --json-schema <schema>          Require the model reply to be JSON matching this schema.
   --disable-slash-commands        Pass leading "/" prompts literally (slash commands are not implemented yet).
   --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
   -h, --help                      Show this help.
@@ -48,9 +56,11 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
 
 	var prompt, model, conversation, outputFormat, inputFormat, shell, autoCompact, maxSpend string
+	var modeFlag, effort, settingsOverride, projectID, jsonSchema string
 	var timeout time.Duration
 	var contextSize int64
-	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv bool
+	var thinkingBudget int
+	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv, newProject bool
 	fs.StringVar(&prompt, "p", "", "")
 	fs.StringVar(&prompt, "print", "", "")
 	fs.StringVar(&prompt, "prompt", "", "")
@@ -67,6 +77,13 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.Int64Var(&contextSize, "context-size", 0, "")
 	fs.StringVar(&autoCompact, "auto-compact", "", "")
 	fs.StringVar(&maxSpend, "max-spend", "", "")
+	fs.StringVar(&modeFlag, "mode", "", "")
+	fs.StringVar(&effort, "effort", "", "")
+	fs.IntVar(&thinkingBudget, "thinking-budget", -1, "")
+	fs.StringVar(&settingsOverride, "settings", "", "")
+	fs.StringVar(&projectID, "project", "", "")
+	fs.BoolVar(&newProject, "new-project", false, "")
+	fs.StringVar(&jsonSchema, "json-schema", "", "")
 	fs.BoolVar(&disableSlash, "disable-slash-commands", false, "")
 	fs.BoolVar(&skipPermissions, "dangerously-skip-permissions", false, "")
 
@@ -76,12 +93,9 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 		return 2
 	}
-	contextSizeSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "context-size" {
-			contextSizeSet = true
-		}
-	})
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	contextSizeSet := setFlags["context-size"]
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "gg: unexpected argument %q\n", fs.Arg(0))
 		return 2
@@ -116,14 +130,33 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "gg: -c/--continue and --conversation are mutually exclusive")
 		return 2
 	}
-	// shortcut: slash commands are not implemented yet, so leading "/" prompts are always passed literally.
-	_ = disableSlash
-	if !offline {
-		switch strings.ToLower(strings.TrimSpace(os.Getenv("GG_OFFLINE"))) {
-		case "1", "true", "yes":
-			offline = true
+	if newProject && strings.TrimSpace(projectID) != "" {
+		fmt.Fprintln(stderr, "gg: --project and --new-project are mutually exclusive")
+		return 2
+	}
+	if effort != "" {
+		effort = strings.ToLower(strings.TrimSpace(effort))
+		switch effort {
+		case "minimal", "low", "medium", "high", "xhigh", "max":
+		default:
+			fmt.Fprintf(stderr, "gg: invalid --effort %q (want minimal, low, medium, high, xhigh, or max)\n", effort)
+			return 2
 		}
 	}
+	if setFlags["thinking-budget"] && thinkingBudget < 0 {
+		fmt.Fprintln(stderr, "gg: --thinking-budget must be >= 0")
+		return 2
+	}
+	if modeFlag != "" {
+		switch strings.ToLower(strings.TrimSpace(modeFlag)) {
+		case "default", "accept-edits", "auto", "plan":
+		default:
+			fmt.Fprintf(stderr, "gg: invalid --mode %q (want default, accept-edits, auto, or plan)\n", modeFlag)
+			return 2
+		}
+	}
+	// shortcut: slash commands are not implemented yet, so leading "/" prompts are always passed literally.
+	_ = disableSlash
 	if strings.TrimSpace(cwd) == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -132,13 +165,50 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 		cwd = wd
 	}
-	compaction, code := resolveCompactionConfig(contextSize, contextSizeSet, autoCompact, stderr)
+	settings, code := loadSessionSettings(cwd, settingsOverride, stderr)
 	if code != 0 {
 		return code
 	}
-	spendCaps, code := resolveSpendCaps(maxSpend, stderr)
+	if !setFlags["offline"] && settings.OfflineMode {
+		offline = true
+	}
+	if !offline {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("GG_OFFLINE"))) {
+		case "1", "true", "yes":
+			offline = true
+		}
+	}
+	if !setFlags["shell"] && strings.TrimSpace(settings.Shell) != "" {
+		shell = strings.TrimSpace(settings.Shell)
+	}
+	if !setFlags["model"] && strings.TrimSpace(model) == "" && strings.TrimSpace(settings.Model) != "" {
+		model = strings.TrimSpace(settings.Model)
+	}
+	if !setFlags["sandbox"] && settings.EnableTerminalSandbox {
+		sandboxEnabled = true
+	}
+	mode := "default"
+	if !setFlags["mode"] && strings.TrimSpace(settings.AgentMode) != "" {
+		mode = strings.ToLower(strings.TrimSpace(settings.AgentMode))
+	}
+	if setFlags["mode"] && modeFlag != "" {
+		mode = strings.ToLower(strings.TrimSpace(modeFlag))
+	}
+	compaction, code := resolveCompactionConfig(settings, contextSize, contextSizeSet, autoCompact, stderr)
 	if code != 0 {
 		return code
+	}
+	spendCaps, code := resolveSpendCaps(settings, maxSpend, stderr)
+	if code != 0 {
+		return code
+	}
+	var schema []byte
+	if strings.TrimSpace(jsonSchema) != "" {
+		schema = []byte(jsonSchema)
+		if err := validateSchemaDefinition(schema); err != nil {
+			fmt.Fprintf(stderr, "gg: invalid --json-schema: %v\n", err)
+			return 2
+		}
 	}
 
 	store, err := daemon.OpenStore(daemon.StoreOptions{})
@@ -155,6 +225,20 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			return fail(stderr, errors.New("no conversation to continue"))
 		}
 		conversation = recent.Conversations[0].ID
+	}
+	boundProjectID := ""
+	if newProject {
+		p, err := store.CreateProject(daemon.CreateProjectInput{Name: filepath.Base(cwd), Path: cwd})
+		if err != nil {
+			return fail(stderr, err)
+		}
+		boundProjectID = p.ID
+	} else if strings.TrimSpace(projectID) != "" {
+		p, err := store.GetProject(strings.TrimSpace(projectID))
+		if err != nil {
+			return fail(stderr, err)
+		}
+		boundProjectID = p.ID
 	}
 	registry, err := daemon.OpenModelRegistry(daemon.ModelRegistryOptions{})
 	if err != nil {
@@ -182,12 +266,6 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	if restricted && outputFormat == "text" {
 		fmt.Fprintln(stderr, `gg: restricted mode: workspace is untrusted; workspace .agents rules are ignored (run "gg trust add" to trust)`)
 	}
-	var approver daemon.PermissionApprover
-	if skipPermissions {
-		approver = func(ctx context.Context, req daemon.PermissionRequest, d daemon.Decision) (bool, error) {
-			return true, nil
-		}
-	}
 	var sandbox *daemon.Sandbox
 	sandboxKind := ""
 	if sandboxEnabled {
@@ -198,22 +276,59 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		defer sandbox.Close()
 		sandboxKind = sandbox.Kind()
 	}
+	planOnly := mode == "plan"
+	permissionPreset := strings.ToLower(strings.TrimSpace(settings.ToolPermission))
+	if permissionPreset == "" {
+		permissionPreset = "request-review"
+	}
+	// Request-review with default mode keeps a nil approver so Ask fails closed
+	// with the standard "approval required" denial (headless has no UI).
+	var approver daemon.PermissionApprover
+	if skipPermissions || permissionPreset != "request-review" || mode != "default" {
+		approver = func(_ context.Context, _ daemon.PermissionRequest, d daemon.Decision) (bool, error) {
+			if permissionPreset == "strict" {
+				return false, nil
+			}
+			if skipPermissions || permissionPreset == "always-proceed" {
+				return true, nil
+			}
+			if planOnly && d.Action == "read_file" {
+				return true, nil
+			}
+			if permissionPreset == "proceed-in-sandbox" && sandbox != nil {
+				return true, nil
+			}
+			switch mode {
+			case "accept-edits":
+				return d.Action == "write_file", nil
+			case "auto":
+				return sandbox != nil, nil
+			}
+			return false, nil
+		}
+	}
 	tools, err := daemon.NewToolExecutor(daemon.ToolExecutorOptions{
 		Workspace:   cwd,
 		Permissions: perms,
 		Approver:    approver,
 		Shell:       shell,
 		Sandbox:     sandbox,
+		PlanOnly:    planOnly,
 	})
 	if err != nil {
 		return fail(stderr, err)
 	}
-	checkpoints, err := daemon.NewCheckpointEngine(daemon.CheckpointEngineOptions{
-		Store:     store,
-		Workspace: cwd,
-	})
-	if err != nil {
-		return fail(stderr, err)
+	var checkpoints *daemon.CheckpointEngine
+	if settings.Checkpoints.CheckpointEnabled() {
+		checkpoints, err = daemon.NewCheckpointEngine(daemon.CheckpointEngineOptions{
+			Store:         store,
+			Workspace:     cwd,
+			MaxCount:      settings.Checkpoints.MaxCount,
+			RetentionDays: settings.Checkpoints.RetentionDays,
+		})
+		if err != nil {
+			return fail(stderr, err)
+		}
 	}
 	var asker daemon.CompactionAsker
 	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
@@ -221,15 +336,21 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			return promptCompactionChoice(stdin, stderr, info)
 		}
 	}
+	systemPrompt := ""
+	if len(schema) > 0 {
+		systemPrompt = "Return a single JSON value that validates against this JSON Schema. Do not wrap it in Markdown fences:\n" + string(compactJSON(schema))
+	}
 	agent, err := daemon.NewAgent(daemon.AgentOptions{
-		Store:           store,
-		Models:          registry,
-		Chat:            v,
-		Tools:           tools,
-		Checkpoints:     checkpoints,
-		Compaction:      compaction,
-		SpendCaps:       spendCaps,
-		CompactionAsker: asker,
+		Store:               store,
+		Models:              registry,
+		Chat:                v,
+		Tools:               tools,
+		Checkpoints:         checkpoints,
+		Compaction:          compaction,
+		SpendCaps:           spendCaps,
+		CompactionAsker:     asker,
+		LocalMaxConcurrency: settings.LocalMaxConcurrency,
+		SystemPrompt:        systemPrompt,
 	})
 	if err != nil {
 		return fail(stderr, err)
@@ -241,14 +362,26 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	res, err := agent.RunTurn(ctx, daemon.TurnInput{
-		ConversationID: conversation,
-		Prompt:         prompt,
-		Model:          model,
-		Offline:        offline,
-	})
+	turnIn := daemon.TurnInput{
+		ConversationID:  conversation,
+		ProjectID:       boundProjectID,
+		Prompt:          prompt,
+		Model:           model,
+		Offline:         offline,
+		ReasoningEffort: effort,
+	}
+	if setFlags["thinking-budget"] {
+		budget := thinkingBudget
+		turnIn.ThinkingBudgetTokens = &budget
+	}
+	res, err := agent.RunTurn(ctx, turnIn)
 	if err != nil {
 		return fail(stderr, err)
+	}
+	if len(schema) > 0 {
+		if err := validateInstance(schema, res.Text); err != nil {
+			return fail(stderr, fmt.Errorf("model output does not match --json-schema: %w", err))
+		}
 	}
 
 	if outputFormat == "json" {
@@ -283,19 +416,58 @@ type jsonOutput struct {
 	Sandbox        string `json:"sandbox,omitempty"`
 }
 
-// resolveCompactionConfig merges settings.json, GG_CONTEXT_SIZE/GG_AUTO_COMPACT
-// env vars, and CLI flags (flags win), then validates the policy.
-func resolveCompactionConfig(contextSize int64, contextSizeSet bool, autoCompact string, stderr io.Writer) (daemon.CompactionConfig, int) {
+// loadSessionSettings loads ~/.gandhi-gravity/cli/settings.json and applies an
+// ephemeral --settings override (inline JSON object or file path), which is
+// merged over the disk values and never persisted.
+func loadSessionSettings(cwd, override string, stderr io.Writer) (daemon.CLISettings, int) {
 	f, err := daemon.OpenCLISettings(daemon.CLISettingsOptions{})
 	if err != nil {
 		fmt.Fprintf(stderr, "gg: %v\n", err)
-		return daemon.CompactionConfig{}, 1
+		return daemon.CLISettings{}, 1
 	}
 	s, err := f.Load()
 	if err != nil {
 		fmt.Fprintf(stderr, "gg: %v\n", err)
-		return daemon.CompactionConfig{}, 1
+		return daemon.CLISettings{}, 1
 	}
+	raw := strings.TrimSpace(override)
+	if raw == "" {
+		return s, 0
+	}
+	data := []byte(raw)
+	if !strings.HasPrefix(raw, "{") {
+		path := raw
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(cwd, path)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			fmt.Fprintf(stderr, "gg: --settings: %v\n", err)
+			return daemon.CLISettings{}, 2
+		}
+		data = b
+	}
+	if err := json.Unmarshal(data, &s); err != nil {
+		fmt.Fprintf(stderr, "gg: invalid --settings override: %v\n", err)
+		return daemon.CLISettings{}, 2
+	}
+	cfg, err := s.Compaction().Normalize()
+	if err != nil {
+		fmt.Fprintf(stderr, "gg: invalid --settings override: %v\n", err)
+		return daemon.CLISettings{}, 2
+	}
+	s.ContextCeiling, s.CompactionMode, s.CompactionThresholdPct, s.CompactionModel, s.MaxRuleBytes =
+		cfg.ContextCeiling, cfg.Mode, cfg.ThresholdPct, cfg.Model, cfg.MaxRuleBytes
+	if err := s.Validate(); err != nil {
+		fmt.Fprintf(stderr, "gg: invalid --settings override: %v\n", err)
+		return daemon.CLISettings{}, 2
+	}
+	return s, 0
+}
+
+// resolveCompactionConfig merges loaded settings, GG_CONTEXT_SIZE/GG_AUTO_COMPACT
+// env vars, and CLI flags (flags win), then validates the policy.
+func resolveCompactionConfig(s daemon.CLISettings, contextSize int64, contextSizeSet bool, autoCompact string, stderr io.Writer) (daemon.CompactionConfig, int) {
 	cfg := s.Compaction()
 	if raw := strings.TrimSpace(os.Getenv("GG_CONTEXT_SIZE")); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
@@ -324,7 +496,7 @@ func resolveCompactionConfig(contextSize int64, contextSizeSet bool, autoCompact
 		}
 		cfg.Mode, cfg.ThresholdPct = mode, pct
 	}
-	cfg, err = cfg.Normalize()
+	cfg, err := cfg.Normalize()
 	if err != nil {
 		fmt.Fprintf(stderr, "gg: %v\n", err)
 		return daemon.CompactionConfig{}, 2
@@ -370,20 +542,10 @@ func promptCompactionChoice(stdin io.Reader, out io.Writer, info daemon.Compacti
 	}
 }
 
-// resolveSpendCaps merges spendCaps from settings.json with GG_MAX_SPEND_USD
+// resolveSpendCaps merges spendCaps from loaded settings with GG_MAX_SPEND_USD
 // and --max-spend (flag wins). The ephemeral max-spend override replaces
 // spendCaps.perSessionUsd for this run; 0 turns that session cap off.
-func resolveSpendCaps(maxSpend string, stderr io.Writer) (daemon.SpendCaps, int) {
-	f, err := daemon.OpenCLISettings(daemon.CLISettingsOptions{})
-	if err != nil {
-		fmt.Fprintf(stderr, "gg: %v\n", err)
-		return daemon.SpendCaps{}, 1
-	}
-	s, err := f.Load()
-	if err != nil {
-		fmt.Fprintf(stderr, "gg: %v\n", err)
-		return daemon.SpendCaps{}, 1
-	}
+func resolveSpendCaps(s daemon.CLISettings, maxSpend string, stderr io.Writer) (daemon.SpendCaps, int) {
 	caps := s.SpendCaps
 	raw, source := strings.TrimSpace(os.Getenv("GG_MAX_SPEND_USD")), "GG_MAX_SPEND_USD"
 	if strings.TrimSpace(maxSpend) != "" {

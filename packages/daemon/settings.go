@@ -130,16 +130,102 @@ func (c SpendCaps) Validate() error {
 	return nil
 }
 
-// CLISettings holds the subset of ~/.gandhi-gravity/cli/settings.json owned by
-// the context/compaction policy and spend caps. Other keys are ignored when
-// reading so the shared sparse settings file can hold unrelated CLI/trust fields.
+// OrchestratorSettings mirrors settings.json `orchestrator` (PRD-MOD-005; not
+// executed yet, validated so the key is safely accepted).
+type OrchestratorSettings struct {
+	Planner  string `json:"planner,omitempty"`
+	Executor string `json:"executor,omitempty"`
+}
+
+// CheckpointsSettings mirrors settings.json `checkpoints` (FSD §5.2).
+type CheckpointsSettings struct {
+	Enabled       *bool `json:"enabled,omitempty"`
+	MaxCount      int   `json:"maxCount,omitempty"`
+	RetentionDays int   `json:"retentionDays,omitempty"`
+}
+
+// CheckpointEnabled defaults to true when the key is absent.
+func (c CheckpointsSettings) CheckpointEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
+
+// AgentBlameSettings mirrors settings.json `agentBlame` (FSD §5.2; backend not started).
+type AgentBlameSettings struct {
+	Enabled  *bool `json:"enabled,omitempty"`
+	GitNotes bool  `json:"gitNotes,omitempty"`
+}
+
+// CLISettings holds the subset of ~/.gandhi-gravity/cli/settings.json the CLI
+// consumes. Other keys are ignored when reading so the shared sparse settings
+// file can hold unrelated fields (trustedWorkspaces, permissions, TUI keys).
 type CLISettings struct {
-	ContextCeiling         int64     `json:"contextCeiling,omitempty"`
-	CompactionMode         string    `json:"compactionMode,omitempty"`
-	CompactionThresholdPct int       `json:"compactionThresholdPct,omitempty"`
-	CompactionModel        string    `json:"compactionModel,omitempty"`
-	MaxRuleBytes           int       `json:"maxRuleBytes,omitempty"`
-	SpendCaps              SpendCaps `json:"spendCaps,omitempty"`
+	ContextCeiling         int64                `json:"contextCeiling,omitempty"`
+	CompactionMode         string               `json:"compactionMode,omitempty"`
+	CompactionThresholdPct int                  `json:"compactionThresholdPct,omitempty"`
+	CompactionModel        string               `json:"compactionModel,omitempty"`
+	MaxRuleBytes           int                  `json:"maxRuleBytes,omitempty"`
+	SpendCaps              SpendCaps            `json:"spendCaps,omitempty"`
+	AgentMode              string               `json:"agentMode,omitempty"`
+	ToolPermission         string               `json:"toolPermission,omitempty"`
+	ArtifactReviewPolicy   string               `json:"artifactReviewPolicy,omitempty"`
+	EnableTerminalSandbox  bool                 `json:"enableTerminalSandbox,omitempty"`
+	AllowNonWorkspace      bool                 `json:"allowNonWorkspaceAccess,omitempty"`
+	Shell                  string               `json:"shell,omitempty"`
+	OfflineMode            bool                 `json:"offlineMode,omitempty"`
+	Model                  string               `json:"model,omitempty"`
+	LocalMaxConcurrency    int                  `json:"localMaxConcurrency,omitempty"`
+	Orchestrator           OrchestratorSettings `json:"orchestrator,omitempty"`
+	Checkpoints            CheckpointsSettings  `json:"checkpoints,omitempty"`
+	AgentBlame             AgentBlameSettings   `json:"agentBlame,omitempty"`
+	SandboxProxy           string               `json:"sandboxProxy,omitempty"`
+}
+
+// Validate checks settings values that are consumed (or reserved) by the CLI.
+func (s CLISettings) Validate() error {
+	if err := s.SpendCaps.Validate(); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(s.AgentMode)) {
+	case "", "default", "accept-edits", "auto", "plan":
+	default:
+		return fmt.Errorf("%w: agentMode must be default, accept-edits, auto, or plan", ErrInvalidInput)
+	}
+	switch strings.ToLower(strings.TrimSpace(s.ToolPermission)) {
+	case "", "request-review", "proceed-in-sandbox", "always-proceed", "strict":
+	default:
+		return fmt.Errorf("%w: toolPermission must be request-review, proceed-in-sandbox, always-proceed, or strict", ErrInvalidInput)
+	}
+	for _, f := range []struct {
+		name string
+		val  string
+		lim  int
+	}{
+		{"shell", s.Shell, 512}, {"model", s.Model, 200}, {"artifactReviewPolicy", s.ArtifactReviewPolicy, 100},
+		{"sandboxProxy", s.SandboxProxy, 2048}, {"orchestrator.planner", s.Orchestrator.Planner, 200},
+		{"orchestrator.executor", s.Orchestrator.Executor, 200},
+	} {
+		if len(f.val) > f.lim || hasControlChars(f.val) {
+			return fmt.Errorf("%w: invalid %s", ErrInvalidInput, f.name)
+		}
+	}
+	if s.Model != "" && strings.ContainsAny(s.Model, " \t\r\n") {
+		return fmt.Errorf("%w: invalid model", ErrInvalidInput)
+	}
+	for _, v := range []string{s.Orchestrator.Planner, s.Orchestrator.Executor} {
+		if v != "" && strings.ContainsAny(v, " \t\r\n") {
+			return fmt.Errorf("%w: invalid orchestrator model", ErrInvalidInput)
+		}
+	}
+	if s.LocalMaxConcurrency < 0 || s.LocalMaxConcurrency > 32 {
+		return fmt.Errorf("%w: localMaxConcurrency must be 0-32", ErrInvalidInput)
+	}
+	if s.Checkpoints.MaxCount < 0 || s.Checkpoints.MaxCount > 10000 {
+		return fmt.Errorf("%w: checkpoints.maxCount must be 0-10000", ErrInvalidInput)
+	}
+	if s.Checkpoints.RetentionDays < 0 || s.Checkpoints.RetentionDays > 3650 {
+		return fmt.Errorf("%w: checkpoints.retentionDays must be 0-3650", ErrInvalidInput)
+	}
+	return nil
 }
 
 func (s CLISettings) Compaction() CompactionConfig {
@@ -206,7 +292,7 @@ func (f *CLISettingsFile) Load() (CLISettings, error) {
 	s.CompactionThresholdPct = cfg.ThresholdPct
 	s.CompactionModel = cfg.Model
 	s.MaxRuleBytes = cfg.MaxRuleBytes
-	if err := s.SpendCaps.Validate(); err != nil {
+	if err := s.Validate(); err != nil {
 		return CLISettings{}, err
 	}
 	return s, nil
