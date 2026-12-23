@@ -764,6 +764,22 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for CLI and daemon packages; live Windows AppContainer extra-dir test passes.
 
+### Slice 3 — Locked Atomic Config Writes, Vault OS Locks, Ledger Reconciliation (2026-12-24, commits `c5047cc` + working tree)
+
+**Shipped:**
+* `packages/daemon/configio.go`, `configio_unix.go`, `configio_windows.go` — `WithFileLock` (OS advisory locks: `flock`/`LockFileEx`, 3s deadline returning `ErrConfigLocked`), `AtomicWriteFile` (0600 temp+fsync+rename), `UpdateJSONFile` (locked read-modify-write preserving unknown keys; corrupt JSON renamed to `path.corrupted.<unix>` and recreated).
+* `packages/cli/internal/slashcmd/slash.go` — `/cost cap|reset-cap` and `/permissions` edits use `daemon.UpdateJSONFile` (removed local last-writer-wins writer).
+* `packages/daemon/trust.go` — trust writes acquire the config lock and use atomic write; corrupt trust file still fails closed.
+* `packages/daemon/models.go` — `saveLocked` uses lock + atomic write; `shortcut:` load-modify-save across separate processes can still lose updates.
+* `packages/daemon/ledger.go` — `ReconcileConversationCost(id)` / `ReconcileCostSummaries()` recompute conversation cost aggregates from ledger rows (repair crash between ledger insert and conversation update).
+* `packages/cli/internal/tui/tui.go` — corrupt `keybindings.json` backed up to `.corrupted.<unix>` and defaults used.
+* `packages/vault/vault.go`, `lock_unix.go`, `lock_windows.go` — `acquireFileLock` now uses OS advisory locks (`flock`/`LockFileEx`) instead of lock-file mtime heuristic; kernel releases lock on process exit (security-sensitive change — **requires `/security-review` before merge**).
+* Tests: `configio_test.go` (20 concurrent locked JSON increments, corrupt backup/recreate, ledger reconciliation); existing trust/models/vault/slash tests pass.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for daemon/tui/slashcmd.
+
+**Remaining from plan (Slice 4+):** provider proxy env tests/docs + retry/backoff, ACP write-error/backpressure, TUI PTY harness/crash logs, portable RAM/VRAM probing, `/resume` shortcuts, full-screen agentview, sandbox CI live verification, UI B1+.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)

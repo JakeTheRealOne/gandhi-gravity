@@ -48,6 +48,74 @@ type RecordUsageInput struct {
 	ReportedCostUSD *float64
 }
 
+// ReconcileConversationCost recomputes a conversation's cost summary columns
+// from its ledger entries (repairs a crash between ledger insert and aggregate update).
+func (s *Store) ReconcileConversationCost(conversationID string) error {
+	id, err := normalizeID(conversationID, "conversation")
+	if err != nil {
+		return err
+	}
+	if _, err := s.GetConversation(id); err != nil {
+		return err
+	}
+	rows, err := s.ledgerDB.Query(`SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd FROM ledger_entries WHERE conversation_id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("daemon: load ledger for reconcile: %w", err)
+	}
+	var input, output, cached int64
+	var total float64
+	for rows.Next() {
+		var in, out, cr, cw int64
+		var cost float64
+		if err := rows.Scan(&in, &out, &cr, &cw, &cost); err != nil {
+			rows.Close()
+			return err
+		}
+		input += in
+		output += out
+		cached += cr + cw
+		total += cost
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if _, err := s.db.Exec(`UPDATE conversations SET input_tokens = ?, output_tokens = ?, cached_tokens = ?, total_usd = ? WHERE id = ?`,
+		input, output, cached, total, id); err != nil {
+		return fmt.Errorf("daemon: reconcile conversation cost: %w", err)
+	}
+	return nil
+}
+
+// ReconcileCostSummaries recomputes cost summaries for every conversation.
+func (s *Store) ReconcileCostSummaries() error {
+	rows, err := s.db.Query(`SELECT id FROM conversations`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if err := s.ReconcileConversationCost(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ComputeCostUSD estimates cost from normalized usage and per-1M-token pricing.
 // InputTokens is uncached input; OutputTokens includes reasoning tokens.
 func ComputeCostUSD(u vault.Usage, p PricingPer1M) float64 {

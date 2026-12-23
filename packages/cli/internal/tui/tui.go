@@ -295,7 +295,11 @@ func (m *Model) loadKeybindings() {
 	var doc struct {
 		Bindings map[string]string `json:"bindings"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Bindings) == 0 {
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		_ = os.Rename(path, fmt.Sprintf("%s.corrupted.%d", path, time.Now().Unix()))
+		return
+	}
+	if len(doc.Bindings) == 0 {
 		return
 	}
 	used := map[string]string{}

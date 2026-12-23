@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
 )
 
 func TestUpdateJSONFileLockedPreservesAndRecovers(t *testing.T) {
@@ -55,5 +57,30 @@ func TestUpdateJSONFileLockedPreservesAndRecovers(t *testing.T) {
 	backups, _ := filepath.Glob(path + ".corrupted.*")
 	if len(backups) != 1 {
 		t.Fatalf("backups = %v", backups)
+	}
+}
+
+func TestReconcileConversationCost(t *testing.T) {
+	store := openTestStore(t, filepath.Join(t.TempDir(), "data"), newClock())
+	defer store.Close()
+	conv, _ := store.CreateConversation(CreateConversationInput{Title: "c", Model: "openai/m"})
+	if _, err := store.RecordUsage(RecordUsageInput{
+		ConversationID: conv.ID, Provider: "openai", Model: "openai/m",
+		Usage: vault.Usage{InputTokens: 100, OutputTokens: 20, CacheReadTokens: 5}, Pricing: PricingPer1M{Input: 10, Output: 20},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE conversations SET input_tokens=0, output_tokens=0, cached_tokens=0, total_usd=0 WHERE id=?`, conv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileCostSummaries(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetConversation(conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.InputTokens != 100 || got.OutputTokens != 20 || got.CachedTokens != 5 || got.TotalUSD != 0.0014 {
+		t.Fatalf("reconciled = %+v", got)
 	}
 }
