@@ -291,6 +291,42 @@ This file records what has actually been implemented, the decisions behind it, a
 * Masking hides secrets for existing sensitive filenames; Unix writes to a masked file hit `/dev/null` and are discarded rather than erroring, while Windows denies read/write/delete. The `~/.env.*` home enumeration is a fixed list (workspace `.env.*` is exhaustive).
 * `sandbox_env` inherits the full parent environment; no env scrubbing/secrets allowlist yet.
 
+### CLI Management Surface — `gg server`, `gg models`, `gg cost`, `gg checkpoints`, `gg conversations`, `-c` resume (FSD §3.1–3.2, 2026-12-23, commit `f5e7bea`)
+
+**Shipped:**
+* `packages/cli/internal/servercmd/` — `gg server <start|status|stop|restart|run> [--addr <host:port>]` (+ `status --json`), `proc_windows.go`/`proc_unix.go` process liveness + detached spawn.
+* `packages/cli/internal/modelscmd/` — `gg models <list [--json] | add <id> | edit <id> | sync [provider] | router>`.
+* `packages/cli/internal/costcmd/` — `gg cost [--session <id> | --today | --month] [--json]` (alias `usage`).
+* `packages/cli/internal/checkpointscmd/` — `gg checkpoints <list | diff <id> | restore <id> [--code-only|--chat-only] | gc>`.
+* `packages/cli/internal/conversationscmd/` — `gg conversations <list | clean | compact>`.
+* `packages/cli/internal/agentcmd/` — `-c`/`--continue` flags resume the most recent conversation (mutually exclusive with `--conversation`; error when store has no conversations).
+* `packages/cli/cmd/gg/main.go` — wires all new subcommands; `usage` alias; updated help.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **`gg server run`:** rejects non-loopback `--addr` (only `localhost`, `127.0.0.1`, or any loopback IP; default `127.0.0.1:0`) before listening. Generates a random 32-byte hex CSRF token per run, serves only `daemon.NewConversationHTTPHandler` (Connect JSON, POST + CSRF + protocol + content-type enforcement from PRD-CAP-001), and writes `~/.gandhi-gravity/cli/daemon/server.json` (dir 0700, file 0600, atomic replace) with `{pid, address, csrfToken, startedAt}`. On context cancel (SIGINT/SIGTERM) shuts down with a 5s deadline and removes the state file only if the pid still matches. Prints only the URL, never the token.
+* **`start`/`restart`:** spawn `<gg> server run --addr <addr>` as a detached child (Unix `Setsid`; Windows `CREATE_NEW_PROCESS_GROUP|CREATE_NO_WINDOW`), stdout/stderr appended to `~/.gandhi-gravity/cli/daemon/server.log` (0600), then poll the state file up to 5s. Already-running `start` is idempotent (exit 0). `restart` reuses the previous non-ephemeral address. `stop` kills the pid, waits up to 3s, removes state. `status`/`stop` treat dead-pid state as not running and delete the stale file. `status --json` omits the CSRF token. Liveness: Windows `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess == STILL_ACTIVE`; Unix `kill(pid, 0)`.
+* **`gg models`:** all operations go through `daemon.ModelRegistry` (`list`/`add`/`edit`/`router`); `edit` applies only explicitly-set flags; `add` defaults `thinking.mode="off"`. `sync [provider] [--key]` opens the vault with `Unlock(nil)`, resolves an enabled vault key per provider (ambiguous keys require `--key`; provider mismatch/ambiguity is usage exit 2), and calls `SyncCatalog` (add-only, existing profiles preserved). `--json` supported on every subcommand.
+* **`gg cost`:** reads `Store.ListLedgerEntries`; `--session` passes through, `--today`/`--month` filter on local-midnight/month-start against `CreatedAt`; mutual exclusion enforced. Aggregates per provider+model (cost desc, then names); human table shows `CACHED = cacheRead + cacheWrite` and a TOTAL row; JSON `{filter, totals, byProviderModel}`.
+* **`gg checkpoints`:** `cwd` is the workspace; opens store + `NewCheckpointEngine`. `list` filters by project/conversation; `diff` calls `PreviewCheckpointDiff` (`(no changes)` when empty); `restore` maps `--code-only`→`code_only`, `--chat-only`→`chat_only`, default `code_and_chat` (nil summarizer); `gc` calls `Prune`. No `summarize_tail`/`summarize_prefix` CLI flags yet.
+* **`gg conversations`:** `list` paginates via `PageSize`/`PageToken` (`--limit` default 20, `--all` includes archived, `--json`). `clean` deletes **only archived** conversations, `--dry-run` lists without deleting, `--json` `{dryRun, deleted}`. `compact <id> [--model <id>]` picks `--model` else `autoRouter.fast`, opens vault/registry, calls `ModelSummarizer.Summarize` on all transcript entries, and atomically replaces the transcript with one `role:"summary"` entry `{Index:0, SummaryRange:{0, len-1}}` mirroring `buildPrefixSummary`.
+* **`-c`/`--continue`:** resolved after opening the store via `ListConversations{PageSize:1}` (most recently updated non-archived); never contacts a provider when the store is empty.
+
+**Tests:**
+* `servercmd_test.go` — live loopback server CSRF enforcement (403 without token, 200 with), state file shape/token length, status text + `--json` (token never printed), clean shutdown removes state; arg/loopback validation includes stale-state cleanup; end-to-end `start`/`status`/`restart`/`stop` against a real built `gg` binary (detached child pid replacement and log file).
+* `modelscmd_test.go` — add/list/edit/router validation and JSON, sync against `httptest` catalog with vault key (ambiguous/disabled/mismatched errors, idempotent re-sync, multi-provider sync), secret never in output/models.json.
+* `costcmd_test.go` — aggregation/sorting/JSON, session/today/month filters, mutual exclusion, empty report.
+* `checkpointscmd_test.go` — list/diff/restore modes/gc, exit codes, JSON, transcript truncation.
+* `conversationscmd_test.go` — pagination/filters/JSON, archived-only clean + dry-run, compact with fake provider + `autoRouter.fast` fallback, error cases.
+* `agentcmd_test.go` — `-c` resumes most recent conversation, empty-store error, mutual exclusion with `--conversation`.
+
+**Deferred / follow-ups / shortcuts:**
+* `gg server` does not yet inject `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` into `run_command` child env, serve remote-control/web client, or attach CLI commands/TUI to the daemon; `start`/`stop` state writes are last-writer-wins across concurrent invocations (`shortcut:` add file lock if needed); `stop` kills only the direct server pid.
+* `gg conversations clean` only removes archived threads (no age/empty-thread heuristics) and does not remove checkpoint rows/refs for deleted conversations (same PRD-CAP-005 cleanup gap).
+* `gg conversations compact` relies on `ModelSummarizer` whose token usage is not recorded in the cost ledger; no partial range selection.
+* `gg checkpoints restore` does not expose the two summarize modes or a diff preview; `gc` prunes only the current workspace's project.
+* `gg models sync`/all model subcommands mutate `models.json` without cross-process locking (existing last-writer-wins shortcut).
+* Not implemented yet: `gg acp`, TUI/Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`, `gg relay`, `gg remote-control`, `gg agents`, `gg install`, `gg update`, `gg changelog`, `gg mic-serve`, and the remaining startup flags (`--mode`, `--effort`, `--thinking-budget`, `--context-size`, `--auto-compact`, `--max-spend`, `--json-schema`, `--settings`, etc.).
+
 ---
 
 ## 3. Conventions for New Slices
@@ -309,4 +345,5 @@ This file records what has actually been implemented, the decisions behind it, a
 5. ~~Shadow-tree 5-mode checkpoints (PRD-CAP-005)~~ — done (`cea9741`).
 6. ~~CLI headless `gg -p` + provider tool-calling / agent turn loop~~ — done (commit `ff14703`).
 7. ~~Workspace Trust (Restricted Mode) + OS kernel sandboxing (PRD-SEC-002)~~ — done (commit `deb26a3`).
-8. `gg server` + CLI management commands (`gg models`, `gg cost`, `gg checkpoints`, `gg conversations`, `-c` resume), then agent governance (PRD-MOD-003/004, PRD-OSS-005), then UI theme tokens + CMP primitives / desktop / web-remote.
+8. ~~`gg server` + CLI management commands (`gg models`, `gg cost`, `gg checkpoints`, `gg conversations`, `-c` resume)~~ — done (`f5e7bea`); daemon attachment/env injection still deferred.
+9. Agent governance: context/compaction policy (PRD-MOD-003), `Auto` router complexity routing + local GPU concurrency governor (PRD-MOD-002/004), spend circuit breakers (PRD-OSS-005), then remaining CLI surfaces (`gg acp`, TUI, Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`) and UI theme tokens + CMP primitives / desktop / web-remote.
