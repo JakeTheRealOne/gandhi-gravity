@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"strings"
@@ -60,7 +61,7 @@ func validateInstance(schemaRaw []byte, text string) error {
 		return fmt.Errorf("reply has trailing JSON data")
 	}
 	var trailing any
-	if err := dec.Decode(&trailing); err == nil {
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return fmt.Errorf("reply has trailing JSON data")
 	}
 	return validateValue(schemaObj, value, "$")

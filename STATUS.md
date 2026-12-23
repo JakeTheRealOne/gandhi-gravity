@@ -26,7 +26,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 | Package / Directory | Status | Notes |
 | :--- | :--- | :--- |
-| `packages/proto` | Done | Connect RPC protos for `VaultService` + `ConversationService`, generated Go + Connect bindings, `schemas/models.schema.json`, `schemas/permissions.schema.json`. Settings/ACP/Remote-Control protos not yet. |
+| `packages/proto` | Done | Connect RPC protos for `VaultService` + `ConversationService`, generated Go + Connect bindings, `schemas/models.schema.json`, `schemas/permissions.schema.json`, `schemas/review_findings.schema.json`. Settings/ACP/Remote-Control protos not yet. |
 | `packages/vault` | Done | Encrypted vault, keyring, masking, provider probes/catalog, OpenAI-family + Anthropic chat adapters with tool calling. Missing adapters listed under PRD-OSS-002/PRD-MOD-002. |
 | `packages/daemon` | On it | Store, service, models, ledger, permissions, trust, sandbox, tools, checkpoints, agent, settings. Review engine, blame, MCP, cron sidecars, OTLP, etc. not started (see §7–§8). |
 | `packages/cli` | On it | Working: `gg -p` (with `-c`), `vault`, `trust`, `server`, `models`, `cost`/`usage`, `checkpoints`, `conversations`. Remaining subcommands listed in §3.1. |
@@ -78,7 +78,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | PRD-CAP-008 | Structured artifacts, plan gates & inline feedback | On it | `brain/<id>/` directory lifecycle only. Missing: artifact CRUD, plan gates, comments, image region annotations. |
 | PRD-CAP-009 | Generative UI (`/generative_ui`) | To do | Not started. |
 | PRD-CAP-010 | Multi-VCS review pane & AI commit workflow | To do | Not started. |
-| PRD-CAP-011 | `/review` & `/security-review` pipelines | To do | Not started (finding schema/tools/UI absent). |
+| PRD-CAP-011 | `/review` & `/security-review` pipelines | On it | `packages/proto/schemas/review_findings.schema.json`, `daemon.RunReview`/`GatherReviewDiff`/`ParseReviewReport`/`ValidateReviewReport` (finding schema + bounds, mode match, security scope footer), headless `gg review` / `gg security-review [path] [--branch <base>] [--model <id>] [--json]` (default uncommitted + path + branch scopes). Remaining: `--fix` auto-apply, `--stack` stacked branches, PR# targets, `/review` & `/security-review` slash commands (A7), line-anchored gutter cards + in-thread report card (CMP-10/11 UI). |
 | PRD-CAP-012 | Agent Blame causal provenance | On it | `data/blame/provenance.sqlite` store, `write_file`/`edit_file`/approved `run_command` shell-patch hunk capture with normalized line hashes + prompt excerpt (≤280) / reasoning digest (≤500), shifted-line matching, `agentBlame.enabled` gating, and `gg blame <file> [--lines L1-L2] [--json]`. `refs/notes/gandhi-blame` sync/read (`gg blame --sync-notes <commit>` when `agentBlame.gitNotes=true`; `gg blame` merges notes) and `git blame --porcelain -w -C` orig-line tie-break integrated. Remaining: automatic notes write during Review-pane commit (A6/UI), `/blame` slash (A7), `MNU-27` UI gutter/popover. |
 | PRD-CAP-013 | Jupyter notebook preview & output-stripped diffs | To do | Not started. |
 | PRD-CAP-014 | Standalone IDE modalities | To do | Not started. |
@@ -253,11 +253,11 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/remote-control` | To do | |
 | `/rename` | On it | Title lock implemented in store; slash absent. |
 | `/resume` (`/switch`, `/conversation`) | On it | `gg -c` resumes latest; interactive picker absent. |
-| `/review` (`/code-review`) | To do | |
+| `/review` (`/code-review`) | On it | Engine + finding schema + `gg review` CLI exist; slash runtime absent (A7); `--stack`/PR targets pending. |
 | `/rewind` (`/undo`, `/checkpoint`) | On it | 5-mode engine + `gg checkpoints` exist; slash picker absent. |
 | `/run-workflow` | To do | |
 | `/schedule` | To do | |
-| `/security-review` (`/sec-review`) | To do | |
+| `/security-review` (`/sec-review`) | On it | Engine + finding schema + `gg security-review` CLI exist with scope footer; slash runtime absent (A7); `--fix` pending. |
 | `/skills` | To do | |
 | `/statusline` | To do | |
 | `/tasks` | To do | |
@@ -345,8 +345,8 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | Feature | Status | Notes |
 | :--- | :--- | :--- |
 | §7.3 Agent Blame provenance (`provenance.sqlite`, git blame mapping, `refs/notes/gandhi-blame`, popover) | On it | `provenance.sqlite` (hunks table fields per §7.3), write/edit/shell-patch hunk capture, normalized hash shifted-line matching + `git blame --porcelain -w -C` orig-line tie-break, `agentBlame.enabled` gating, `refs/notes/gandhi-blame` write/read + `gg blame` CLI done. Pending: automatic note write in Review-pane commit (A6/UI), UI gutter + `MNU-27` popover. |
-| §7.4 `/review` pipeline (targets `--branch`/`--stack`/PR/path, `--fix`, finding schema) | To do | Not started. |
-| §7.4 `/security-review` pipeline (taint analysis, CWE/OWASP, scope footer, `--fix`) | To do | Not started. |
+| §7.4 `/review` pipeline (targets `--branch`/`--stack`/PR/path, `--fix`, finding schema) | On it | Finding schema (`review_findings.schema.json`), engine + validation, uncommitted/path/`--branch` targets, `gg review` CLI rendering (text/JSON) done. Remaining: `--stack`, PR targets, `--fix`, slash/UI rendering. |
+| §7.4 `/security-review` pipeline (taint analysis, CWE/OWASP, scope footer, `--fix`) | On it | Security system prompt (taint, CWE/OWASP tags), always-appended static scope footer, schema validation, `gg security-review` text/JSON output done. Remaining: `--fix`, slash/UI cards/gutters. |
 | Built-in subagents (`self`, `research`, `browser`, `image-generator`) | To do | Not started. |
 | `Auto` router complexity selection (<5 ms) | Done | Deterministic heuristic over prompt + FSD §7.5 turn context (slash command, estimated token length ≥32k, tool history, diff markers, stack traces) in `<5ms`; `openrouter/auto` delegation via a slot mapped to an `openrouter/auto` profile. |
 | `Orchestrator` (planner/executor pairing + escalation) | To do | Explicitly unsupported today. |
@@ -457,15 +457,14 @@ Timing is stated as slice counts and test gates, not calendar dates — the repo
 
 Yes, today — through the terminal, without a TUI or any UI:
 * `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing with FSD §7.5 complexity inputs, `--offline`, checkpoints, `--context-size`, `--auto-compact` (interactive Ask choices on a TTY), spend caps (`spendCaps` in settings, `--max-spend`, `GG_MAX_SPEND_USD`), `--print-timeout`, `-c`/`--conversation` resume, text/`json`/`stream-json` output (incl. `spendWarnings`), `--mode`/`--effort`/`--thinking-budget`, `--settings` override, `--json-schema`, `--agent`, `--add-dir`, `--log-file`, `--project`/`--new-project`, `--no-server`.
-* Management commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`, `gg local status|discover`, `gg blame <file> [--lines L1-L2] [--json]` (Blame records for files written/edited by turns).
+* Management/workflow commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`, `gg local status|discover`, `gg blame <file> [--lines L1-L2] [--json]` (write/edit/shell turns), `gg review` / `gg security-review [path] [--branch <base>] [--model <id>] [--json]`.
 
-Not testable by a user yet: interactive TUI / slash commands, spend-cap pause banner UI, Desktop App / Remote Control Web UI, review/security-review workflows, Agent Blame slash/UI (CLI `gg blame` works for write/edit turns), multi-agent, browser, voice/remote.
+Not testable by a user yet: interactive TUI / slash commands, spend-cap pause banner UI, Desktop App / Remote Control Web UI, review/security-review slash/UI (CLI `gg review`/`gg security-review` work headlessly; `--fix`/`--stack` pending), Agent Blame slash/UI (CLI `gg blame` works), multi-agent, browser, voice/remote.
 
 ### 5.2 Immediate next slice
 
-**A1** (`2888477`), **A2** (`ef09f97`), **A3** (`e043bc2`, `ab97962`), **A4** (`10a0ba2`, `367fd44`, `b9bc442`) and **A5 (backend complete, working tree)**: provenance store, write/edit/shell-patch capture, `agentBlame.enabled` gating, `refs/notes/gandhi-blame` sync/read, `git blame --porcelain` tie-break, `gg blame`. **Next / still skipped**:
-* A5 non-backend remainder: `/blame` slash (A7), `MNU-27` gutter/popover + Review-pane automatic notes on commit (A6/UI).
-* **Next slice: A6 `/review` & `/security-review`**.
+**A1** (`2888477`), **A2** (`ef09f97`), **A3** (`e043bc2`, `ab97962`), **A4** (`10a0ba2`, `367fd44`, `b9bc442`) and **A5** committed (`33b41f5`, `1c42abd`) and **A6 (in progress, working tree)**: review/security-review engine + finding schema + `gg review` / `gg security-review` headless commands done. **Next / still skipped**:
+* A6 remainder: `--fix` auto-apply, `--stack` stacked branches, PR# targets, slash `/review` & `/security-review` (A7), UI report cards/gutter annotations; A5 non-backend `/blame` slash + `MNU-27` + review-pane auto notes.
 * A4 cleanup still open (items below).
 * `gg server` attachment (`--server` flag); sandbox 403 marker blocking local-API calls from inside the terminal sandbox.
 * Requires non-Windows hosts/real environments: live macOS Seatbelt + Linux bubblewrap verification, real OS keyring integration test (fake only today).
@@ -483,7 +482,7 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 | **A3** | Settings + flags parity: permissions path, wired settings keys, `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--project`/`--new-project`/`--log-file`, `--agent`, `--add-dir`, `--output-format stream-json`, `--no-server` (implemented; `--server` attach/input formats and reserved-key enforcement moved to A4/backends) | FSD §3.2, §5.2 | — implemented |
 | **A4** | Daemon/security gaps (working tree): done — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`, child-env injection (`GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID`). Remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve` + VRAM badges, Unix sandbox live verification (macOS/Linux hosts), real OS keyring test, Restricted Mode gating for remaining loaders | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings — in progress |
 | **A5** | Agent Blame provenance backend + `gg blame` (backend complete, working tree): provenance store, write/edit/shell-patch capture, gating, shifted-line + git blame tie-break, Git Notes sync/read, `gg blame` CLI. Remaining non-backend: `/blame` slash (A7), UI popover + automatic notes on commit | PRD-CAP-012, FSD §3.1 `gg blame`, §7.3 | A4 (store/transcript) — backend done |
-| **A6** | `/review` & `/security-review` engines + finding schema + CLI rendering + `--fix` | PRD-CAP-011, FSD §7.4 | Agent runtime |
+| **A6** | `/review` & `/security-review` (working tree): finding schema, engine/validation, uncommitted/path/`--branch` scopes, headless `gg review`/`gg security-review` text+JSON, security scope footer. Remaining: `--fix`, `--stack`, PR target, slash/UI rendering | PRD-CAP-011, FSD §7.4 | Agent runtime — in progress |
 | **A7** | Go TUI (inline + alt-screen), slash-command dispatcher, core slash commands (`/help`, `/model`, `/context`, `/compact`, `/cost`, `/vault`, `/resume`, `/rewind`, `/rename`, `/clear`, `/exit`, `/permissions`, `/diff`, `/plan`), `gg acp` stdio server, `gg help <subcommand>` forwarding | PRD-CAP-020, FSD §3.1/§4/§6.2, §1.1 | A1–A6 |
 
 **CLI MVP test gate (after A7, ~7 slices from now):** a user installs/builds `gg`, unlocks the vault, adds a key or local runtime, runs one headless CI prompt and one interactive TUI session exercising Auto routing, tools + approval, sandbox, context/spend controls, 5-mode rewind, `/review`, `/security-review`, Agent Blame, and `gg acp`. Beyond this point the CLI is "MVP testable"; slices A1–A3 are each independently user-testable as they land (spend caps at A1 is the first new user-facing CLI capability).

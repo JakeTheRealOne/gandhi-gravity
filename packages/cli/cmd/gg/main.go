@@ -13,6 +13,7 @@ import (
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/costcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/localcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/modelscmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/reviewcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/servercmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/trustcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/vaultcmd"
@@ -43,6 +44,13 @@ func main() {
 		os.Exit(checkpointscmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "conversations":
 		os.Exit(conversationscmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "review" || args[0] == "security-review":
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gg: resolve working directory: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(reviewcmd.Run(args[1:], args[0], wd, os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "blame":
 		wd, err := os.Getwd()
 		if err != nil {
@@ -88,6 +96,7 @@ Usage:
   gg checkpoints <list | diff <id> | restore <id> [--code-only|--chat-only] | gc>
   gg conversations <list | clean | compact>
   gg blame <file> [--lines L1-L2] [--json]
+  gg review | gg security-review [path] [--branch <base>] [--model <id>] [--json]
   gg local <status | discover> [--json]
   gg help
 

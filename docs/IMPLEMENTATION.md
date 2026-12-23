@@ -577,6 +577,29 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `blamecmd`, `agentcmd`.
 
+### A6 (partial) — `/review` & `/security-review` Engine, Finding Schema, Headless CLI (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/proto/schemas/review_findings.schema.json` — FSD §7.4 finding report contract (`mode`, `summary`, `findings[]` with id/severity/category/cwe/owasp/file/startLine/endLine/title/explanation/suggestedReplacement).
+* `packages/daemon/review.go` — `ReviewReport`/`ReviewFinding` types, review/security system prompts, `GatherReviewDiff` (default `HEAD` tracked staged+unstaged diff, path-filtered, `--branch` `base...HEAD`, unborn-HEAD fallback to staged+unstaged, 400 KiB truncation with marker, sanitized git env), `RunReview` (autoRouter.fast fallback model, strict JSON parse with optional single code fence, mode equality check, validation, security scope footer `SecurityReviewScopeFooter` always appended), `ParseReviewReport`, `ValidateReviewReport` (severity/category enums, unique IDs, relative workspace file paths/no `..`/absolute/slash-root, line bounds, length caps, unknown-field rejection, trailing-JSON rejection).
+* `packages/cli/internal/reviewcmd/review.go` + `cmd/gg/main.go` — extra headless `gg review` / `gg security-review [path] [--branch <base>] [--model <id>] [--json]` until A7 slash runtime; text rendering shows severity/ID/file:lines/title/CWE/OWASP/category/explanation/suggestedReplacement; `--fix` and `--stack` exit 2 "not implemented yet"; usage errors exit 2, target/runtime errors exit 1/2.
+* Tests: `daemon/review_test.go` (diff scopes/path escape/bad branch/non-git/truncation, review + security runs, fenced JSON, no-changes skips provider, mode mismatch, validation table, trailing/unknown JSON); `reviewcmd/review_test.go` (fake provider end-to-end text/JSON, security footer/CWE, no-changes zero provider hits, flag/arg errors, help, secret scan).
+* Also fixed trailing-JSON detection in `agentcmd/jsonschema.go` (`dec.Decode` must return `io.EOF`).
+
+**Design decisions & invariants:**
+* Review output is untrusted model data: strict decode (`DisallowUnknownFields`), enum/range/path validation before display; findings with absolute or `..` paths rejected.
+* Security reviews always carry the static-scope footer in `Summary` (model-provided footer not duplicated).
+* No provider call when the diff is empty (`No changes to review.`).
+* Only tracked working-tree changes are diffed (untracked files, `--stack`, PR targets, `--fix` not implemented yet); diff truncated at 400 KiB (`shortcut:`).
+
+**Deferred / remaining A6:**
+* `--fix` auto-apply of non-breaking suggested replacements (permission-gated, respecting mode/toolPermission).
+* `--stack` stacked-branch sequential review, `<PR#>` target.
+* `/review` & `/security-review` slash commands (A7) and UI CMP-10/CMP-11 report/finding cards + line-anchored gutters.
+* Review token usage/cost not yet recorded in the ledger.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `reviewcmd`. Live NeuralWatt check: `gg security-review main.go --model openai-compatible/deepseek-v4.1-flash --json` returned a valid `security-review` report with `SEC-001` SQL-injection finding tagged `CWE-89` / `A03:2021-Injection` and the scope footer.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)
@@ -620,8 +643,9 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 12. ~~**A2:** context/compaction/router gaps — Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation~~ — done (`ef09f97`; `/compact` slash waits on A7).
 13. ~~**A3:** settings + flags parity~~ — done (`e043bc2`, `ab97962`); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
 14. ~~**A4:** daemon/security gaps~~ — partial committed (`10a0ba2`, `367fd44`, `b9bc442`); remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders.
-15. ~~**A5:** Agent Blame provenance backend~~ — backend complete (working tree): store, write/edit/shell-patch capture, gating, Git Notes sync/read, git blame tie-break, `gg blame` CLI. Remaining — `/blame` slash (A7), UI popover + auto notes on commit → then A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
-16. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
-17. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
+15. ~~**A5:** Agent Blame provenance backend~~ — complete (`33b41f5`, `1c42abd`); remaining non-backend `/blame` slash (A7), UI popover + auto notes on commit.
+16. **A6 (in progress, working tree):** review/security-review engine, finding schema, uncommitted/path/`--branch` scopes, `gg review`/`gg security-review` CLI, security scope footer. Remaining — `--fix`, `--stack`, PR target, slash/UI rendering → then A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+17. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
+18. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 
 Full slice details, dependencies, and gate definitions live in `STATUS.md` §5.1–§5.5.
