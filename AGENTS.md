@@ -17,6 +17,16 @@ Never violate these non-negotiable product invariants:
 5. **Native Mobile Apps Are Out of Scope:** Do not design, scaffold, or add code for native iOS or Android apps. Multi-device control is handled strictly via **Outbound E2EE Remote Control** across desktops, laptops, SSH hosts, and desktop web browsers.
 6. **Unified Local Store:** Desktop App, `gg` CLI, Standalone IDE, and ACP extensions **must** share the single local store under `~/.gandhi-gravity/data/`—never create separate per-surface conversation databases.
 
+### Development Environment & Bootstrap
+
+Before editing, confirm the machine can build and test (full details in `README.md`):
+
+* **Required:** Go `1.26+` (`go version`; tested with Go 1.27.5) and `git` on `PATH` (checkpoint shadow-git + tests shell out to git). First build/test needs network access or a populated `GOMODCACHE` to fetch Go modules.
+* **Optional:** a C compiler for `CGO_ENABLED=1 go test -race`; `buf` + `protoc-gen-go` (`v1.36.11`) + `protoc-gen-connect-go` only when editing `.proto` files (generated bindings are committed); `bwrap` (Linux) / Windows 11 24H2+ for live sandbox tests (they skip if unavailable). No Node/TypeScript toolchain is required until UI packages are scaffolded.
+* **Workspace rule:** the repo root is a `go.work` workspace, not a module. Always pass explicit package paths, e.g. `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...`; `go test ./packages/...` fails. Build the CLI to a temp path (`go build -o <tmp>/gg ./packages/cli/cmd/gg`), never into the repo root.
+* **Hermetic tests:** tests set temp `HOME`/`USERPROFILE`, use fake providers/keyrings and temp passphrase files; never put real secrets in tests or commit `~/.gandhi-gravity/` data.
+* **Fresh checkout is enough:** proto/bindings and schemas are committed; no codegen, database seed, or configure step is required before running the verification gates in §6.
+
 ---
 
 ## 2. Monorepo Layout & Ownership Boundaries
