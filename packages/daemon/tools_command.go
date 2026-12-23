@@ -79,7 +79,7 @@ func (e *ToolExecutor) runCommand(ctx context.Context, raw json.RawMessage) Tool
 			Cwd:     cwd,
 			Stdout:  stdout,
 			Stderr:  stderr,
-			Env:     os.Environ(),
+			Env:     e.mergedCommandEnv(ctx),
 		})
 		if runErr != nil {
 			if ctx.Err() != nil {
@@ -94,7 +94,7 @@ func (e *ToolExecutor) runCommand(ctx context.Context, raw json.RawMessage) Tool
 		// shortcut: CommandContext kills only the direct shell process; process groups/job objects need platform-specific cleanup if daemons spawn children.
 		cmd := exec.CommandContext(cmdCtx, shell.Path, shell.CommandArgs(args.Command)...)
 		cmd.Dir = cwd
-		cmd.Env = os.Environ()
+		cmd.Env = e.mergedCommandEnv(ctx)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
 		runErr := cmd.Run()

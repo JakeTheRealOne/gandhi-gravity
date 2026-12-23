@@ -829,3 +829,30 @@ func TestHeadlessLocalConcurrencyEnv(t *testing.T) {
 	}
 	t.Setenv("GG_LOCAL_MAX_CONCURRENCY", "")
 }
+
+func TestLoadServerEnv(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if env := loadServerEnv(); env != nil {
+		t.Fatalf("missing state env = %v", env)
+	}
+	dir := filepath.Join(home, ".gandhi-gravity", "cli", "daemon")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "server.json")
+	if err := os.WriteFile(path, []byte(`{"pid":1,"address":"127.0.0.1:1234","csrfToken":"tok-123"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := loadServerEnv()
+	if env["GG_LS_ADDRESS"] != "127.0.0.1:1234" || env["GG_CSRF_TOKEN"] != "tok-123" {
+		t.Fatalf("env = %v", env)
+	}
+	if err := os.WriteFile(path, []byte(`not json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if env := loadServerEnv(); env != nil {
+		t.Fatalf("corrupt state env = %v", env)
+	}
+}

@@ -85,7 +85,7 @@ This file records what has actually been implemented, the decisions behind it, a
 * `packages/daemon/service_test.go` — Connect JSON round trip (create/list/get/update/delete), error code mapping, raw JSON camelCase shape, cross-instance second daemon client + transcript share, header enforcement (CSRF/protocol/content-type/method/empty token).
 
 **Deferred / follow-ups / shortcuts (current state):**
-* Still open: `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child env injection, 403 inside terminal sandbox (marker). (Orphaned shadow-checkpoint cleanup on conversation delete resolved in A4 below.)
+* Landed in A4 below: orphaned shadow-checkpoint cleanup on conversation delete and `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child env injection. Still open: 403 inside terminal sandbox (marker).
 * Landed in later slices: `gg server` lifecycle (`f5e7bea`), `gg conversations list|clean|compact`, `gg -c` resume (`f5e7bea`), shadow checkpoints (`cea9741`). Fork is still unimplemented.
 * Artifact content CRUD under `brain/<id>/` (PRD-CAP-008); only the brain dir lifecycle exists here.
 * TypeScript proto bindings for the UI/remote client.
@@ -502,6 +502,25 @@ This file records what has actually been implemented, the decisions behind it, a
 * `gg local pull`/`serve`, RAM/VRAM fit badges; Restricted Mode gating for MCP/hooks/workflows/plugin binaries/repo env loaders (loaders not built yet).
 * Deferred A3 leftovers: `--input-format json|stream-json`, reserved settings-key enforcement (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`), `gg checkpoints` honoring `checkpoints` settings, sandbox binding for `--add-dir`, settings writer/`/config`.
 
+### A4 (continued) — Child Env Injection into `run_command` (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/daemon/tools.go` — `ToolExecutorOptions.ChildEnv`, `WithToolEnv(ctx, map)` (context-scoped per-turn env), `mergedCommandEnv` overlay (os.Environ → ChildEnv → turn env, keys overridden not duplicated).
+* `packages/daemon/tools_command.go` — sandboxed and unsandboxed `run_command` use `mergedCommandEnv(ctx)`.
+* `packages/daemon/agent.go` — each tool call batch runs with `WithToolEnv(ctx, {"GG_CONVERSATION_ID": convID, "GG_PROJECT_ID": conv.ProjectID})`.
+* `packages/cli/internal/agentcmd/agent.go` — `loadServerEnv()` reads `~/.gandhi-gravity/cli/daemon/server.json` and injects `GG_LS_ADDRESS` + `GG_CSRF_TOKEN` when valid (missing/corrupt state yields nil; length/control validated).
+* Tests: `a4_env_test.go` overlay precedence + end-to-end turn with a `run_command` tool probe verifying conversation/project/server-address values; `agentcmd` `TestLoadServerEnv`.
+
+**Design decisions & invariants:**
+* Server address/CSRF token come from the `gg server` state file; stale state is injected as-is (no pid liveness check here).
+* Per-turn values only apply to tool children; they are never written to transcripts or logs.
+* `merge` drops inherited duplicates of overridden keys so child processes see one value per variable.
+
+**Still skipped (tracked in STATUS):**
+* `--server` attachment/daemon turn execution, 403 marker inside the terminal sandbox, `gg local pull`/`serve` + VRAM badges, live Unix sandbox / real OS keyring verification, Restricted Mode gating for remaining loaders, deferred A3 leftovers (`--input-format json|stream-json`, reserved settings-key enforcement, `gg checkpoints` settings, sandbox add-dir roots, settings writer).
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon` and `agentcmd`.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)
@@ -544,7 +563,7 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 11. ~~**A1:** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume~~ — done (`2888477`); monthly/token ceilings + banner remain open.
 12. ~~**A2:** context/compaction/router gaps — Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation~~ — done (`ef09f97`; `/compact` slash waits on A7).
 13. ~~**A3:** settings + flags parity~~ — done (`e043bc2`, `ab97962`); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
-14. **A4 (in progress, working tree):** done — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`. Remaining — `gg server` env injection/attach, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders → then A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+14. **A4 (in progress, working tree):** done — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`, child-env injection into `run_command`. Remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders → then A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
 15. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
 16. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 

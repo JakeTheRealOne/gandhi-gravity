@@ -348,6 +348,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			return false, nil
 		}
 	}
+	serverEnv := loadServerEnv()
 	tools, err := daemon.NewToolExecutor(daemon.ToolExecutorOptions{
 		Workspace:           cwd,
 		Permissions:         perms,
@@ -356,6 +357,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		Sandbox:             sandbox,
 		PlanOnly:            planOnly,
 		ExtraWorkspaceRoots: extraRoots,
+		ChildEnv:            serverEnv,
 	})
 	if err != nil {
 		return fail(stderr, err)
@@ -742,6 +744,40 @@ func loadAgentPrompt(cwd, name string, workspaceTrusted bool) (string, error) {
 		return text, nil
 	}
 	return "", fmt.Errorf("agent %q not found (checked workspace .agents/agents and global config/agents)", name)
+}
+
+const maxServerEnvValue = 4096
+
+// loadServerEnv reads ~/.gandhi-gravity/cli/daemon/server.json and returns
+// GG_LS_ADDRESS and GG_CSRF_TOKEN for sandboxed tool children when a server
+// state file is present. Missing/corrupt files yield nil (no injection).
+func loadServerEnv() map[string]string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".gandhi-gravity", "cli", "daemon", "server.json"))
+	if err != nil {
+		return nil
+	}
+	var st struct {
+		Address   string `json:"address"`
+		CSRFToken string `json:"csrfToken"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil
+	}
+	env := map[string]string{}
+	if a := strings.TrimSpace(st.Address); a != "" && len(a) <= maxServerEnvValue && !hasControl(a) {
+		env["GG_LS_ADDRESS"] = a
+	}
+	if t := strings.TrimSpace(st.CSRFToken); t != "" && len(t) <= maxServerEnvValue && !hasControl(t) {
+		env["GG_CSRF_TOKEN"] = t
+	}
+	if len(env) == 0 {
+		return nil
+	}
+	return env
 }
 
 // appendRunLog appends one summary line to --log-file (no prompt or secrets).

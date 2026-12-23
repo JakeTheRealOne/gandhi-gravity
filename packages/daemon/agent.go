@@ -472,7 +472,8 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			res.Checkpoints = append(res.Checkpoints, cp.ID)
 			preToolCheckpointDone = true
 		}
-		results, runErr := a.tools.RunToolCalls(ctx, a.store, convID, calls)
+		toolCtx := WithToolEnv(ctx, map[string]string{"GG_CONVERSATION_ID": convID, "GG_PROJECT_ID": conv.ProjectID})
+		results, runErr := a.tools.RunToolCalls(toolCtx, a.store, convID, calls)
 		res.ToolResults = append(res.ToolResults, results...)
 		transcriptLen += len(calls)
 		if runErr != nil {

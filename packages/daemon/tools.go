@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -70,6 +71,9 @@ type ToolExecutorOptions struct {
 	PlanOnly      bool // session mode "plan": deny all mutating tools
 	// ExtraWorkspaceRoots are additional directories mounted by --add-dir.
 	ExtraWorkspaceRoots []string
+	// ChildEnv is merged into run_command child environments (e.g. GG_LS_ADDRESS,
+	// GG_CSRF_TOKEN from gg server). Per-turn values come via WithToolEnv.
+	ChildEnv map[string]string
 }
 
 // ToolExecutor runs built-in tools gated by the permission engine and optional
@@ -84,6 +88,7 @@ type ToolExecutor struct {
 	now           func() time.Time
 	planOnly      bool
 	extraRoots    []string
+	childEnv      map[string]string
 }
 
 func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
@@ -128,7 +133,67 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 		now:           now,
 		planOnly:      opts.PlanOnly,
 		extraRoots:    extraRoots,
+		childEnv:      copyStringMap(opts.ChildEnv),
 	}, nil
+}
+
+type toolEnvContextKey struct{}
+
+// WithToolEnv attaches per-turn environment variables (GG_CONVERSATION_ID,
+// GG_PROJECT_ID) that run_command injects into child processes.
+func WithToolEnv(ctx context.Context, env map[string]string) context.Context {
+	if len(env) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, toolEnvContextKey{}, copyStringMap(env))
+}
+
+func toolEnvFromContext(ctx context.Context) map[string]string {
+	if ctx == nil {
+		return nil
+	}
+	env, _ := ctx.Value(toolEnvContextKey{}).(map[string]string)
+	return env
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// mergedCommandEnv overlays ChildEnv then per-turn context env on os.Environ.
+func (e *ToolExecutor) mergedCommandEnv(ctx context.Context) []string {
+	base := os.Environ()
+	overlay := make(map[string]string, len(e.childEnv)+4)
+	for k, v := range e.childEnv {
+		overlay[k] = v
+	}
+	for k, v := range toolEnvFromContext(ctx) {
+		overlay[k] = v
+	}
+	if len(overlay) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(overlay))
+	for _, kv := range base {
+		idx := strings.IndexByte(kv, '=')
+		if idx > 0 {
+			if _, ok := overlay[kv[:idx]]; ok {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for k, v := range overlay {
+		out = append(out, k+"="+v)
+	}
+	return out
 }
 
 type ToolCall struct {
