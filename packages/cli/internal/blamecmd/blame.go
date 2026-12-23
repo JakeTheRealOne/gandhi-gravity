@@ -13,13 +13,16 @@ import (
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 )
 
-const usageText = `Usage: gg blame <file> [--lines L1-L2] [--json]
+const usageText = `Usage: gg blame <file> [--lines L1-L2] [--json] [--sync-notes <commit>]
 
-  Queries the Agent Blame provenance index for AI-authored hunks in <file>
-  and prints prompt excerpt, model, turn, and reasoning digest.
+  Queries the Agent Blame provenance index (and refs/notes/gandhi-blame when
+  present) for AI-authored hunks in <file> and prints prompt excerpt, model,
+  turn, and reasoning digest.
 
-  --lines L1-L2   Restrict output to hunks overlapping these current file lines (e.g. 10-25).
-  --json          Machine-readable output.
+  --lines L1-L2        Restrict output to hunks overlapping these current file lines (e.g. 10-25).
+  --json               Machine-readable output.
+  --sync-notes <commit>  Write this repository's provenance records to
+                       refs/notes/gandhi-blame on <commit> (requires agentBlame.gitNotes=true).
 `
 
 func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -28,7 +31,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprint(stderr, usageText)
 		return 2
 	}
-	var fileArg, linesRaw string
+	var fileArg, linesRaw, syncCommit string
 	asJSON := false
 	var positional []string
 	for i := 0; i < len(args); i++ {
@@ -48,6 +51,15 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			linesRaw = args[i]
 		case strings.HasPrefix(a, "--lines="):
 			linesRaw = strings.TrimPrefix(a, "--lines=")
+		case a == "--sync-notes":
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "gg blame: --sync-notes requires a commit hash")
+				return 2
+			}
+			i++
+			syncCommit = args[i]
+		case strings.HasPrefix(a, "--sync-notes="):
+			syncCommit = strings.TrimPrefix(a, "--sync-notes=")
 		case strings.HasPrefix(a, "-"):
 			fmt.Fprintf(stderr, "gg blame: unknown flag %q\n\n%s", a, usageText)
 			return 2
@@ -101,7 +113,57 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintf(stderr, "gg blame: %v\n", err)
 		return 1
 	}
-	located := daemon.LocateProvenance(records, string(contentBytes))
+	if notes, noteErr := daemon.ReadGitNotes(cwd); noteErr == nil {
+		seen := map[string]bool{}
+		for _, r := range records {
+			seen[r.HunkID] = true
+		}
+		for _, r := range notes {
+			if r.FilePath != rel || seen[r.HunkID] {
+				continue
+			}
+			records = append(records, r)
+			seen[r.HunkID] = true
+		}
+	}
+	if strings.TrimSpace(syncCommit) != "" {
+		settings, err := daemon.OpenCLISettings(daemon.CLISettingsOptions{})
+		if err != nil {
+			fmt.Fprintf(stderr, "gg blame: %v\n", err)
+			return 1
+		}
+		loaded, err := settings.Load()
+		if err != nil {
+			fmt.Fprintf(stderr, "gg blame: %v\n", err)
+			return 1
+		}
+		if !loaded.AgentBlame.GitNotes {
+			fmt.Fprintln(stderr, "gg blame: --sync-notes requires agentBlame.gitNotes=true in settings.json")
+			return 2
+		}
+		all, err := prov.ListHunks(daemon.BlameFilter{RepoRoot: root})
+		if err != nil {
+			fmt.Fprintf(stderr, "gg blame: %v\n", err)
+			return 1
+		}
+		if err := daemon.WriteGitNotesForCommit(cwd, strings.TrimSpace(syncCommit), all); err != nil {
+			fmt.Fprintf(stderr, "gg blame: %v\n", err)
+			if errors.Is(err, daemon.ErrInvalidInput) || errors.Is(err, daemon.ErrNotFound) {
+				return 2
+			}
+			return 1
+		}
+		fmt.Fprintf(stdout, "Synced %d provenance record(s) to refs/notes/gandhi-blame for %s\n", len(all), strings.TrimSpace(syncCommit))
+		return 0
+	}
+	var origins map[int]int
+	if blameLines, err := daemon.GitBlameLines(cwd, rel); err == nil {
+		origins = make(map[int]int, len(blameLines))
+		for _, bl := range blameLines {
+			origins[bl.FinalLine] = bl.OrigLine
+		}
+	}
+	located := daemon.LocateProvenanceWithOrigins(records, string(contentBytes), origins)
 	var filtered []daemon.LocatedHunk
 	for _, loc := range located {
 		if startLine > 0 && (loc.CurrentLineEnd < startLine || loc.CurrentLineStart > endLine) {

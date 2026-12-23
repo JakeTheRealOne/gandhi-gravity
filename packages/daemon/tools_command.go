@@ -61,6 +61,10 @@ func (e *ToolExecutor) runCommand(ctx context.Context, raw json.RawMessage) Tool
 		return toolError(fmt.Sprintf("run_command: %v", err))
 	}
 
+	var blameBefore map[string][]byte
+	if shouldSnapshotCommand(ctx, e) {
+		blameBefore = snapshotWorkspaceForBlame(e.workspace)
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	stdout := &limitedBuffer{limit: maxCommandOutputBytes}
@@ -113,6 +117,9 @@ func (e *ToolExecutor) runCommand(ctx context.Context, raw json.RawMessage) Tool
 				exitCode = -1
 			}
 		}
+	}
+	if blameBefore != nil && !timedOut {
+		e.recordCommandBlame(ctx, blameBefore, snapshotWorkspaceForBlame(e.workspace))
 	}
 	duration := e.now().Sub(start).Milliseconds()
 	out := runCommandOutput{

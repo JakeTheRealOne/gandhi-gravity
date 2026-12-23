@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -176,5 +177,74 @@ func TestAgentRecordsWriteAndEditProvenance(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ws, "denied.txt")); !os.IsNotExist(err) {
 		t.Fatal("denied write created file")
+	}
+}
+
+func TestRunCommandShellPatchProvenance(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "old.txt"), []byte("keep\nold\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prov, err := OpenProvenance(ProvenanceOptions{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prov.Close()
+	eng, _ := newTestPermissionEngine(t, ws)
+	approveAll := func(context.Context, PermissionRequest, Decision) (bool, error) { return true, nil }
+	shellName := "sh"
+	if runtime.GOOS == "windows" {
+		shellName = "cmd"
+	}
+	ex, err := NewToolExecutor(ToolExecutorOptions{
+		Workspace: ws, Permissions: eng, Shell: shellName, Approver: approveAll, Provenance: prov,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithBlameContext(context.Background(), BlameContext{
+		ConversationID: "shellconv", TurnIndex: 2, ProviderID: "openai", ModelID: "openai/test-model",
+		UserPromptExcerpt: "patch files", ReasoningDigest: "shell edit",
+	})
+	run := func(cmd string) {
+		args, _ := json.Marshal(map[string]any{"command": cmd})
+		if res := ex.Execute(ctx, ToolCall{ID: "1", Name: "run_command", Arguments: args}); res.IsError {
+			t.Fatalf("run_command %q failed: %s", cmd, res.Output)
+		}
+	}
+	run("echo changed > old.txt")
+	run("echo fresh > new.txt")
+	list, err := prov.ListHunks(BlameFilter{ConversationID: "shellconv"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("shell provenance records = %+v", list)
+	}
+	byFile := map[string]BlameRecord{}
+	for _, r := range list {
+		byFile[r.FilePath] = r
+	}
+	oldRec, ok := byFile["old.txt"]
+	if !ok || oldRec.LineStart != 1 || oldRec.LineEnd != 1 || oldRec.NormalizedLineHashes[0] != NormalizedLineHash("changed") ||
+		oldRec.UserPromptExcerpt != "patch files" || oldRec.TurnIndex != 2 {
+		t.Fatalf("old.txt record = %+v", oldRec)
+	}
+	newRec, ok := byFile["new.txt"]
+	if !ok || newRec.LineStart != 1 || newRec.LineEnd != 1 || newRec.NormalizedLineHashes[0] != NormalizedLineHash("fresh") {
+		t.Fatalf("new.txt record = %+v", newRec)
+	}
+	// Denied command captures nothing.
+	denyEx, err := NewToolExecutor(ToolExecutorOptions{Workspace: ws, Permissions: eng, Shell: shellName, Provenance: prov})
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyCtx := WithBlameContext(context.Background(), BlameContext{ConversationID: "deniedshell"})
+	args, _ := json.Marshal(map[string]any{"command": "echo nope > denied.txt"})
+	if res := denyEx.Execute(denyCtx, ToolCall{ID: "2", Name: "run_command", Arguments: args}); !res.Denied {
+		t.Fatalf("expected denial: %+v", res)
+	}
+	if got, _ := prov.ListHunks(BlameFilter{ConversationID: "deniedshell"}); len(got) != 0 {
+		t.Fatalf("denied command recorded provenance: %+v", got)
 	}
 }

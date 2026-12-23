@@ -155,6 +155,11 @@ type AgentBlameSettings struct {
 	GitNotes bool  `json:"gitNotes,omitempty"`
 }
 
+// BlameEnabled defaults to true when the key is absent (FSD §5.1).
+func (a AgentBlameSettings) BlameEnabled() bool {
+	return a.Enabled == nil || *a.Enabled
+}
+
 // CLISettings holds the subset of ~/.gandhi-gravity/cli/settings.json the CLI
 // consumes. Other keys are ignored when reading so the shared sparse settings
 // file can hold unrelated fields (trustedWorkspaces, permissions, TUI keys).

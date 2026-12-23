@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -109,5 +110,57 @@ func TestBlameErrors(t *testing.T) {
 	var out bytes.Buffer
 	if code := Run([]string{"--help"}, ws, strings.NewReader(""), &out, &out); code != 0 || !strings.Contains(out.String(), "Usage: gg blame") {
 		t.Fatalf("help exit=%d out=%q", code, out.String())
+	}
+}
+
+func TestBlameSyncNotesAndReadFromNotes(t *testing.T) {
+	ws := setupBlame(t)
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "Test")
+	git("add", "notes.txt")
+	git("commit", "-q", "-m", "initial")
+	commit := git("rev-parse", "HEAD")
+
+	// Disabled gitNotes refuses sync.
+	if code, _, errOut := run(t, ws, "notes.txt", "--sync-notes", commit); code != 2 || !strings.Contains(errOut, "gitNotes=true") {
+		t.Fatalf("disabled sync exit=%d stderr=%q", code, errOut)
+	}
+	settingsDir := filepath.Join(os.Getenv("HOME"), ".gandhi-gravity", "cli")
+	if err := os.MkdirAll(settingsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"), []byte(`{"agentBlame":{"gitNotes":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run(t, ws, "notes.txt", "--sync-notes", commit)
+	if code != 0 || !strings.Contains(out, "Synced 1 provenance record(s)") || errOut != "" {
+		t.Fatalf("sync exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if bad := git("status", "--porcelain"); bad != "" {
+		t.Fatalf("sync mutated working tree: %q", bad)
+	}
+	// Fresh HOME (no provenance.sqlite): gg blame reads records from Git Notes.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	code, out, errOut = run(t, ws, "notes.txt")
+	if code != 0 || errOut != "" {
+		t.Fatalf("notes blame exit=%d stderr=%q", code, errOut)
+	}
+	if !strings.Contains(out, "notes.txt:3-4") || !strings.Contains(out, "prompt: write two and three") || !strings.Contains(out, "reasoning: needed lines") {
+		t.Fatalf("notes blame output = %q", out)
 	}
 }

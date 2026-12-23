@@ -79,7 +79,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | PRD-CAP-009 | Generative UI (`/generative_ui`) | To do | Not started. |
 | PRD-CAP-010 | Multi-VCS review pane & AI commit workflow | To do | Not started. |
 | PRD-CAP-011 | `/review` & `/security-review` pipelines | To do | Not started (finding schema/tools/UI absent). |
-| PRD-CAP-012 | Agent Blame causal provenance | On it | `data/blame/provenance.sqlite` store, `write_file`/`edit_file` hunk capture with normalized line hashes + prompt excerpt (≤280) / reasoning digest (≤500), shifted-line matching, and `gg blame <file> [--lines L1-L2] [--json]`. Remaining: approved shell-patch (`run_command`) capture; `git blame --porcelain -w -C` mapping (hash matching used today); `refs/notes/gandhi-blame` Git Notes write/read synced to commit workflow + `agentBlame.gitNotes`; `/blame` slash; `MNU-27` UI gutter/popover. |
+| PRD-CAP-012 | Agent Blame causal provenance | On it | `data/blame/provenance.sqlite` store, `write_file`/`edit_file`/approved `run_command` shell-patch hunk capture with normalized line hashes + prompt excerpt (≤280) / reasoning digest (≤500), shifted-line matching, `agentBlame.enabled` gating, and `gg blame <file> [--lines L1-L2] [--json]`. `refs/notes/gandhi-blame` sync/read (`gg blame --sync-notes <commit>` when `agentBlame.gitNotes=true`; `gg blame` merges notes) and `git blame --porcelain -w -C` orig-line tie-break integrated. Remaining: automatic notes write during Review-pane commit (A6/UI), `/blame` slash (A7), `MNU-27` UI gutter/popover. |
 | PRD-CAP-013 | Jupyter notebook preview & output-stripped diffs | To do | Not started. |
 | PRD-CAP-014 | Standalone IDE modalities | To do | Not started. |
 | PRD-CAP-015 | Built-in browser & sandboxed browser subagent | To do | Not started. |
@@ -132,7 +132,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `gg acp` | To do | ACP stdio server not started. |
 | `gg agents` (`agent`) | To do | Not started. |
 | `gg agentview` | To do | Not started. |
-| `gg blame` | On it | `gg blame <file> [--lines L1-L2] [--json]` queries the provenance index and maps hunks onto current lines; Git Notes query when `agentBlame.gitNotes` enabled still pending. |
+| `gg blame` | Done | `gg blame <file> [--lines L1-L2] [--json]` queries provenance + `refs/notes/gandhi-blame`, maps shifted/duplicate hunks via normalized hashes + `git blame --porcelain -w -C` orig-line tie-break; extra `--sync-notes <commit>` writes notes when `agentBlame.gitNotes=true`. |
 | `gg changelog` | To do | Not started. |
 | `gg checkpoints` | Done | `list`, `diff <id>`, `restore <id> [--code-only\|--chat-only]`, `gc`, `--json`. |
 | `gg cost` (`usage`) | Done | `--session/--today/--month/--json`; alias `usage` wired; prints INPUT/OUTPUT/REASONING/CACHED/USD/entries per provider/model. |
@@ -213,7 +213,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/add-dir` | To do | |
 | `/agents` | To do | |
 | `/automation` | To do | |
-| `/blame` | On it | Provenance store/capture + `gg blame` exist; slash runtime absent. |
+| `/blame` | On it | Provenance store/capture/notes + `gg blame` complete; slash runtime absent (A7). |
 | `/boost` | To do | |
 | `/browser` | To do | |
 | `/btw` | To do | |
@@ -297,7 +297,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `localMaxConcurrency` | Done | Passed from settings into `AgentOptions.LocalMaxConcurrency` (0 = process-wide default 1; explicit >0 creates a per-agent governor). `GG_LOCAL_MAX_CONCURRENCY` env wired in `gg -p`. |
 | `orchestrator` (`planner`, `executor`) | On it | Key parsed/validated; Orchestrator execution still not implemented (PRD-MOD-005). |
 | `checkpoints` (`enabled`, `maxCount`, `retentionDays`) | On it | `gg -p` honors `enabled` (false skips engine) and passes `maxCount`/`retentionDays` to the engine; `gg checkpoints` subcommand still uses defaults. |
-| `agentBlame` (`enabled`, `gitNotes`) | On it | Key parsed/validated; provenance capture + `gg blame` implemented; `enabled=false` gating and `gitNotes` note sync to `refs/notes/gandhi-blame` not wired yet. |
+| `agentBlame` (`enabled`, `gitNotes`) | Done | `enabled=false` skips provenance capture in `gg -p`; `gitNotes=true` gates `gg blame --sync-notes <commit>` writing `refs/notes/gandhi-blame` (Review-pane auto-commit note hook waits on A6/UI). |
 | TUI/theme/voice/remote/OTLP keys (`agentViewOnStart`, `sharedServer`, `colorScheme`, `lightColorScheme`, `darkColorScheme`, `altScreenMode`, `editor`, `editorMode`, `vimInsertFirst`, `verbosity`, `runningLightSpeed`, `copyOnSelect`, `usageIndicators`, `hideActiveItems`, `pickerGrouping`, `queuedMessages`, `clearScrollbackOnResize`, `disableSlashCommands`, `historySize`, `showThinking`, `useTerminalCursor`, `statusLine`, `title`, `voice`, `remoteControl`, `otel`) | To do | Not read/written yet. No settings persistence path other than trust writes; `$schema`/corrupt-recovery flow not implemented. |
 
 ### 3.8 Keyboard Shortcuts (FSD §6)
@@ -344,7 +344,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 | Feature | Status | Notes |
 | :--- | :--- | :--- |
-| §7.3 Agent Blame provenance (`provenance.sqlite`, git blame mapping, `refs/notes/gandhi-blame`, popover) | On it | `provenance.sqlite` (hunks table fields per §7.3), write/edit hunk capture, normalized hash shifted-line matching, `gg blame` CLI done. Pending: `run_command` shell-patch capture, `git blame --porcelain -w -C` coordinate mapping, `refs/notes/gandhi-blame` sync, UI gutter + `MNU-27` popover. |
+| §7.3 Agent Blame provenance (`provenance.sqlite`, git blame mapping, `refs/notes/gandhi-blame`, popover) | On it | `provenance.sqlite` (hunks table fields per §7.3), write/edit/shell-patch hunk capture, normalized hash shifted-line matching + `git blame --porcelain -w -C` orig-line tie-break, `agentBlame.enabled` gating, `refs/notes/gandhi-blame` write/read + `gg blame` CLI done. Pending: automatic note write in Review-pane commit (A6/UI), UI gutter + `MNU-27` popover. |
 | §7.4 `/review` pipeline (targets `--branch`/`--stack`/PR/path, `--fix`, finding schema) | To do | Not started. |
 | §7.4 `/security-review` pipeline (taint analysis, CWE/OWASP, scope footer, `--fix`) | To do | Not started. |
 | Built-in subagents (`self`, `research`, `browser`, `image-generator`) | To do | Not started. |
@@ -439,7 +439,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | MNU-24 | Installed Plugin & MCP Server `⋮` Menus | To do |
 | MNU-25 | Automations Schedule Pickers & Row `⋮` Menu | To do |
 | MNU-26 | 5-Mode Turn Checkpoint & Partial Compaction Menu | To do (backend engine done) |
-| MNU-27 | Agent Blame Causal Provenance Popover | To do (provenance store/capture + `gg blame` done; UI popover pending) |
+| MNU-27 | Agent Blame Causal Provenance Popover | To do (backend store/capture/notes + `gg blame` done; UI popover pending) |
 
 ### 4.4 Stitch Artboards
 
@@ -463,8 +463,9 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 
 ### 5.2 Immediate next slice
 
-**A1** (`2888477`), **A2** (`ef09f97`), **A3** (`e043bc2`, `ab97962`), **A4** (`10a0ba2`, `367fd44`, `b9bc442`) and **A5 (in progress, working tree)**: A5 done so far — provenance store, write/edit hunk capture, shifted-line lookup, `gg blame`. **Next / still skipped**:
-* A5 remainder: `run_command` shell-patch capture, Git Notes sync (`refs/notes/gandhi-blame` / `agentBlame.gitNotes` / `agentBlame.enabled` gating), `git blame --porcelain` mapping, `/blame` slash + UI gutter/popover.
+**A1** (`2888477`), **A2** (`ef09f97`), **A3** (`e043bc2`, `ab97962`), **A4** (`10a0ba2`, `367fd44`, `b9bc442`) and **A5 (backend complete, working tree)**: provenance store, write/edit/shell-patch capture, `agentBlame.enabled` gating, `refs/notes/gandhi-blame` sync/read, `git blame --porcelain` tie-break, `gg blame`. **Next / still skipped**:
+* A5 non-backend remainder: `/blame` slash (A7), `MNU-27` gutter/popover + Review-pane automatic notes on commit (A6/UI).
+* **Next slice: A6 `/review` & `/security-review`**.
 * A4 cleanup still open (items below).
 * `gg server` attachment (`--server` flag); sandbox 403 marker blocking local-API calls from inside the terminal sandbox.
 * Requires non-Windows hosts/real environments: live macOS Seatbelt + Linux bubblewrap verification, real OS keyring integration test (fake only today).
@@ -481,7 +482,7 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 | **A2** | Finish context/compaction/router gaps: Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation (committed `ef09f97`; `/compact` slash waits on A7) | PRD-MOD-003, PRD-MOD-004, FSD §7.5 | — implemented |
 | **A3** | Settings + flags parity: permissions path, wired settings keys, `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--project`/`--new-project`/`--log-file`, `--agent`, `--add-dir`, `--output-format stream-json`, `--no-server` (implemented; `--server` attach/input formats and reserved-key enforcement moved to A4/backends) | FSD §3.2, §5.2 | — implemented |
 | **A4** | Daemon/security gaps (working tree): done — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`, child-env injection (`GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID`). Remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve` + VRAM badges, Unix sandbox live verification (macOS/Linux hosts), real OS keyring test, Restricted Mode gating for remaining loaders | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings — in progress |
-| **A5** | Agent Blame provenance backend + `gg blame` (working tree): provenance store, write/edit hunk capture, shifted-line matching, `gg blame` CLI. Remaining: `run_command` shell-patch capture, Git Notes sync, `git blame --porcelain` mapping, `/blame` slash, UI popover | PRD-CAP-012, FSD §3.1 `gg blame`, §7.3 | A4 (store/transcript) — in progress |
+| **A5** | Agent Blame provenance backend + `gg blame` (backend complete, working tree): provenance store, write/edit/shell-patch capture, gating, shifted-line + git blame tie-break, Git Notes sync/read, `gg blame` CLI. Remaining non-backend: `/blame` slash (A7), UI popover + automatic notes on commit | PRD-CAP-012, FSD §3.1 `gg blame`, §7.3 | A4 (store/transcript) — backend done |
 | **A6** | `/review` & `/security-review` engines + finding schema + CLI rendering + `--fix` | PRD-CAP-011, FSD §7.4 | Agent runtime |
 | **A7** | Go TUI (inline + alt-screen), slash-command dispatcher, core slash commands (`/help`, `/model`, `/context`, `/compact`, `/cost`, `/vault`, `/resume`, `/rewind`, `/rename`, `/clear`, `/exit`, `/permissions`, `/diff`, `/plan`), `gg acp` stdio server, `gg help <subcommand>` forwarding | PRD-CAP-020, FSD §3.1/§4/§6.2, §1.1 | A1–A6 |
 

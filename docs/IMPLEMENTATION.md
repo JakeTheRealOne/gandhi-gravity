@@ -539,12 +539,43 @@ This file records what has actually been implemented, the decisions behind it, a
 * Provenance DB stores prompt/reasoning excerpts locally (0600 dir/DB via SQLite); no vault secrets.
 
 **Deferred / remaining A5:**
-* Approved `run_command` shell-patch capture (workspace before/after diff).
-* `refs/notes/gandhi-blame` write/read integration + `agentBlame.enabled` gating.
+* (Resolved in A5 continued below: `run_command` shell-patch capture + `agentBlame.enabled` gating.)
+* `refs/notes/gandhi-blame` write/read integration.
 * `git blame --porcelain -w -C` coordinate mapping for rebases.
 * `/blame` slash command (A7 slash runtime), `MNU-27` provenance popover and editor gutter (UI).
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `blamecmd`, `agentcmd`. Live NeuralWatt check: `write_file` turn created `hello.py`; `gg blame hello.py` printed `hello.py:1-2 model=openai-compatible/deepseek-v4.1-flash …` with prompt/reasoning; `--lines 1-2 --json` returned the located hunk.
+
+### A5 (continued) — Shell-Patch Capture & `agentBlame.enabled` Gating (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/daemon/blame_shell.go` + `tools_command.go` — approved `run_command` executions snapshot regular workspace files before/after (Lstat walk skipping `.git`, symlinks/reparse points, binary files, files >2 MiB, capped at 2000 files / 32 MiB) and record provenance hunks for modified/created text files via the same `recordFileBlame` path; skipped for denied commands, timed-out commands, and when no blame context/provenance is attached.
+* `packages/daemon/settings.go` — `AgentBlameSettings.BlameEnabled()` (defaults true).
+* `packages/cli/internal/agentcmd/agent.go` — only opens/passes the provenance store when `agentBlame.enabled` is not false.
+* Tests: `provenance_test.go` `TestRunCommandShellPatchProvenance` (modified + created files, denied command records nothing); `agentcmd` `TestHeadlessBlameDisabledSetting` (no hunks when disabled; hunk recorded when enabled).
+
+**Design decisions & shortcuts:**
+* Shell-patch capture is diff-based best-effort: content is held only in memory, only hashes/excerpts are persisted. `shortcut:` snapshots are workspace-only (extra `--add-dir` roots ignored), skip binaries/>2 MiB, and cap total size.
+* `agentBlame.gitNotes` remains parsed-only; Git Notes sync waits on a commit workflow (A6/Review pane).
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `blamecmd`, `agentcmd`.
+
+### A5 (finished backend) — Git Notes Sync, `git blame` Tie-Break (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/daemon/gitnotes.go` — `WriteGitNotesForCommit(repoRoot, commit, records)` (validate hex commit, compact JSON ≤4 MiB, `git -C <root> notes --ref=refs/notes/gandhi-blame add -f -F - <commit>` with sanitized env; verifies commit exists; never touches index/HEAD), `ReadGitNotes(repoRoot)` (lists notes on `refs/notes/gandhi-blame`, merges/dedupes by `hunk_id`, corrupt JSON → `ErrCorrupt`), `GitBlameLines(repoRoot, relFile)` parsing `git blame --porcelain -w -C` into current→original line mappings, and `LocateProvenanceWithOrigins` (uses blame original-line overlap as a tie-breaker when a hash sequence matches multiple positions).
+* `packages/cli/internal/blamecmd/blame.go` — `gg blame` merges `refs/notes/gandhi-blame` records with the local index (dedupe by hunk ID), uses git blame origins when available, and adds `--sync-notes <commit>` (requires `agentBlame.gitNotes=true` in `settings.json`; writes all repo records and prints the synced count).
+* Tests: `gitnotes_test.go` (notes write/read/idempotent, unknown/invalid commit errors, index/HEAD untouched, non-repo empty, porcelain parser including 3-field single-line headers, tie-break overlap behavior); `blamecmd` `TestBlameSyncNotesAndReadFromNotes` (disabled sync refused, enabled sync writes notes, fresh HOME reads blame from Git Notes only).
+
+**Design decisions & invariants:**
+* Git Notes are written only through the explicit `--sync-notes <commit>` CLI hook until the Review-pane commit workflow exists (A6/UI); notes are compact JSON arrays of `BlameRecord`, containing no vault secrets or full transcripts.
+* Commits are validated as hex refs before being passed to git; stdin is used for note bodies (no payload in argv).
+* `git blame --porcelain -w -C` is used as a tie-breaker only; primary shifted-line matching remains normalized line hashes.
+* `shortcut:` git notes are not auto-invalidated on later rewrites; latest `add -f` wins per commit.
+
+**Remaining non-backend A5 items:** `/blame` slash (A7 slash runtime), `MNU-27` gutter/popover UI, automatic notes on Review-pane commit (A6/UI).
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `blamecmd`, `agentcmd`.
 
 ---
 
@@ -589,7 +620,7 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 12. ~~**A2:** context/compaction/router gaps — Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation~~ — done (`ef09f97`; `/compact` slash waits on A7).
 13. ~~**A3:** settings + flags parity~~ — done (`e043bc2`, `ab97962`); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
 14. ~~**A4:** daemon/security gaps~~ — partial committed (`10a0ba2`, `367fd44`, `b9bc442`); remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders.
-15. **A5 (in progress, working tree):** Agent Blame provenance store, write/edit hunk capture, shifted-line matching, `gg blame` CLI. Remaining — `run_command` shell-patch capture, Git Notes sync, `git blame --porcelain` mapping, `/blame` slash, UI popover → then A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+15. ~~**A5:** Agent Blame provenance backend~~ — backend complete (working tree): store, write/edit/shell-patch capture, gating, Git Notes sync/read, git blame tie-break, `gg blame` CLI. Remaining — `/blame` slash (A7), UI popover + auto notes on commit → then A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
 16. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
 17. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 

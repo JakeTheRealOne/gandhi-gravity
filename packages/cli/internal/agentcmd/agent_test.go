@@ -953,3 +953,37 @@ func TestHeadlessModesProjectAndWorkspaceAgent(t *testing.T) {
 		t.Fatal("secret leaked")
 	}
 }
+
+func TestHeadlessBlameDisabledSetting(t *testing.T) {
+	env := setupHeadless(t)
+	code, _, errOut := runHeadless(t, env.ws, "-p", "write note", "--model", "openai/test-model", "--dangerously-skip-permissions", "--settings", `{"agentBlame":{"enabled":false}}`)
+	if code != 0 {
+		t.Fatalf("disabled blame exit=%d stderr=%q", code, errOut)
+	}
+	prov, err := daemon.OpenProvenance(daemon.ProvenanceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list, err := prov.ListHunks(daemon.BlameFilter{}); err != nil || len(list) != 0 {
+		prov.Close()
+		t.Fatalf("disabled blame recorded hunks: %+v err=%v", list, err)
+	}
+	prov.Close()
+	// Default (enabled) records the overwrite hunk.
+	if err := os.WriteFile(filepath.Join(env.ws, "note.txt"), []byte("hello tool\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runHeadless(t, env.ws, "-p", "write note", "--model", "openai/test-model", "--dangerously-skip-permissions")
+	if code != 0 {
+		t.Fatalf("enabled blame exit=%d stderr=%q", code, errOut)
+	}
+	prov, err = daemon.OpenProvenance(daemon.ProvenanceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prov.Close()
+	list, err := prov.ListHunks(daemon.BlameFilter{})
+	if err != nil || len(list) != 1 || list[0].FilePath != "note.txt" || list[0].NormalizedLineHashes[0] != daemon.NormalizedLineHash("new") {
+		t.Fatalf("enabled blame hunks = %+v err=%v", list, err)
+	}
+}
