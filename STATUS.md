@@ -50,7 +50,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | PRD-OSS-002 | Universal multi-provider BYOK connectivity | On it | Vault supports all listed providers (key storage/probes) with hot reload; chat adapters exist only for OpenAI-compatible family + Anthropic. Missing chat/catalog adapters: `google-genai`, `azure-foundry`, `vertex-ai`, `aws-bedrock`, `litert-lm`; no explicit Anthropic-compatible custom gateway type; UI key manager pending. |
 | PRD-OSS-003 | Encrypted local key vault & full lifecycle | Done | `packages/vault` + `gg vault add/list/edit/test/rotate/remove/unlock/lock` (`edit` supports label, base URL, custom headers, and `--enable|--disable`; `test` reports validity and latency). OS keyring unit-tested with fake; real keyring untested; Desktop/Web vault UI pending. |
 | PRD-OSS-004 | Zero-quota PAY-AS-YOU-GO token ledger | Done | `cost_ledger.sqlite` stores input/output/reasoning/cache-read/cache-write tokens, `ComputeCostUSD`, provider-reported cost diagnostics, `gg cost` (`usage`) prints INPUT/OUTPUT/REASONING/CACHED/USD/entries. Remaining: non-USD user-currency conversion and the Context & Cost Ring UI (PRD-CAP-006). |
-| PRD-OSS-005 | Optional local spend circuit breakers | To do | Off by default. Spec asks for soft warnings + hard-pause breakers scoped per turn, per conversation, rolling 24h, and monthly, in USD **or** tokens (PRD), with clean pause + `Resume / Adjust Cap` (`Resume (+$x)` / `Switch to Local Model` banner). FSD §5.2/§3.2 settings: `spendCaps.{perTurnUsd,perSessionUsd,dailyUsd}`, `--max-spend`, `GG_MAX_SPEND_USD`. None implemented. |
+| PRD-OSS-005 | Optional local spend circuit breakers | On it | Off by default. Implemented USD caps `spendCaps.{perTurnUsd, perSessionUsd, dailyUsd}` (FSD §5.2), `--max-spend` / `GG_MAX_SPEND_USD` ephemeral session-cap override, soft warnings at 80% (`spendWarnings` in `TurnResult` + stderr), hard pause before further provider calls/tools with `ErrSpendCapPaused` (`SpendCapPauseError`: scope, cap, spent, resume hint); per-turn, per-conversation (session), and rolling 24h scopes. Gaps: PRD's rolling-monthly scope and token-ceiling option are not in the FSD §5.2 schema/not implemented; interactive `Resume / Adjust Cap` banner (CMP-08) and `/cost cap|reset-cap` slash pending. |
 | PRD-OSS-006 | Zero-default telemetry & self-hosted OTLP | On it | Invariant holds: no telemetry code exists and nothing is sent by default. Opt-in OTLP exporter (`GG_OTEL_EXPORTER_OTLP_ENDPOINT`) not implemented. |
 
 ### 2.2 MOD — Models, Local Runtimes & Routing
@@ -109,7 +109,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 | Component | Status | Notes |
 | :--- | :--- | :--- |
-| §1.1 Turn execution, checkpointing, routing & security lifecycle | On it | Turn loop, checkpoints, auto routing, permissions, sandbox wired. Pending: streaming responses, approval UI/remote sync, spend-cap check before enqueue, `Orchestrator`, lifecycle hooks (`SessionStart`/`PreInvocation`/`PreToolUse`/`PostToolUse`/`PostInvocation`/`Stop` — `hooks.json` not started), Agent Blame hunk provenance. |
+| §1.1 Turn execution, checkpointing, routing & security lifecycle | On it | Turn loop, checkpoints, auto routing, permissions, sandbox, spend-cap checks/warnings/hard pause wired. Pending: streaming responses, approval UI/remote sync, spend-cap pause banner UI, `Orchestrator`, lifecycle hooks (`SessionStart`/`PreInvocation`/`PreToolUse`/`PostToolUse`/`PostInvocation`/`Stop` — `hooks.json` not started), Agent Blame hunk provenance. |
 | §1.2 `ConversationService` Connect HTTP+JSON API | On it | `Create/List/Get/Update/Delete`, CSRF/protocol/content-type enforcement, error mapping. Pending: `DeleteConversation` removal of orphaned shadow checkpoints; child-env injection (`GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID`) into sandboxed tools; 403 inside terminal sandbox (marker) once sandbox env exists. |
 | §1.3 Encrypted local key vault & provider normalization | On it | See PRD-OSS-002/003. |
 | §1.4 Editable model registry schema (`models.json`) | Done | Schema + validation + catalog sync. |
@@ -163,7 +163,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `--thinking-budget` | To do | Uses profile config only. |
 | `--context-size` | Done | 0 = model profile; merged over settings/env. |
 | `--auto-compact` | Done | `<50-95>%` \| `ask` \| `off`; merged over settings/env. |
-| `--max-spend` | To do | Spend caps not implemented. |
+| `--max-spend` | Done | USD float; ephemeral session-cap override of `spendCaps.perSessionUsd` (0 disables the session cap for the run); invalid/negative exits 2. |
 | `--offline` | Done | Blocks non-local providers; env `GG_OFFLINE=1` too. |
 | `--agent` | To do | Not started. |
 | `--add-dir` | To do | Not started. |
@@ -194,7 +194,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `GG_CONTEXT_SIZE` | Done | Merged over settings; flags win. |
 | `GG_AUTO_COMPACT` | Done | `85%`/`ask`/`off`; flags win. |
 | `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OLLAMA_HOST`, `GG_CUSTOM_BASE_URL` | To do | Provider env overrides not implemented (keys must be in vault). |
-| `GG_MAX_SPEND_USD` | To do | Spend caps not implemented. |
+| `GG_MAX_SPEND_USD` | Done | Session-cap override; `--max-spend` flag wins; invalid exits 2. |
 | `GG_LOCAL_MAX_CONCURRENCY` | To do | `AgentOptions.LocalMaxConcurrency` exists; env not wired. |
 | `GG_OTEL_EXPORTER_OTLP_ENDPOINT` | To do | OTLP export not implemented. |
 | `GG_CLI_GRAPHICS`, `GG_CLI_OSC94`, `GG_CLI_MAC_OPTION_AS_ALT`, `GG_DISABLE_AUTO_UPDATE` | To do | No TUI/updater yet. |
@@ -223,7 +223,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/config` (`/settings`) | To do | Settings file is read-only today. |
 | `/context` | On it | Ceiling config + `--context-size` exist; slash/UI absent. |
 | `/copy` | To do | |
-| `/cost` (`/usage`) | On it | Ledger + `gg cost` exist; slash runtime absent. |
+| `/cost` (`/usage`) | On it | Ledger + `gg cost` exist; spend caps enforced via `spendCaps` / `--max-spend`; slash `/cost cap <$>` / `reset-cap` and UI pending. |
 | `/customizations` | To do | |
 | `/detach` | To do | |
 | `/diff` | To do | |
@@ -293,7 +293,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `trustedWorkspaces` | Done | Read/written by `gg trust` (atomic 0600, preserves other keys). |
 | `contextCeiling`, `compactionMode`, `compactionThresholdPct`, `compactionModel`, `maxRuleBytes` | Done | Read by `daemon.OpenCLISettings`; consumed by agent/CLI. |
 | `model`, `agentMode`, `toolPermission`, `artifactReviewPolicy`, `enableTerminalSandbox`, `allowNonWorkspaceAccess`, `shell`, `offlineMode`, `sandboxProxy` | To do | Not read from settings yet (equivalent CLI flags where noted: `--shell`, `--offline`, `--sandbox`). |
-| `spendCaps` (`perTurnUsd`, `perSessionUsd`, `dailyUsd`) | To do | Spend caps not implemented. |
+| `spendCaps` (`perTurnUsd`, `perSessionUsd`, `dailyUsd`) | Done | Parsed/validated (`0`–`1,000,000`, finite; bad type = corrupt, bad value = invalid) and enforced by `Agent.RunTurn`; soft warning at 80%. Interactive Resume/Adjust Cap UI, monthly and token ceilings remain open (see PRD-OSS-005). |
 | `localMaxConcurrency` | On it | `AgentOptions.LocalMaxConcurrency` implemented; settings key not wired. |
 | `orchestrator` (`planner`, `executor`) | To do | Orchestrator not implemented. |
 | `checkpoints` (`enabled`, `maxCount`, `retentionDays`) | To do | Engine defaults 100/30d exist; settings key not wired. |
@@ -456,17 +456,18 @@ Timing is stated as slice counts and test gates, not calendar dates — the repo
 ### 5.1 What you can test today (headless CLI alpha)
 
 Yes, today — through the terminal, without a TUI or any UI:
-* `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing, `--offline`, checkpoints, `--context-size`, `--auto-compact`, `--print-timeout`, `-c`/`--conversation` resume, text or `--output-format json`.
+* `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing, `--offline`, checkpoints, `--context-size`, `--auto-compact`, spend caps (`spendCaps` in settings, `--max-spend`, `GG_MAX_SPEND_USD`), `--print-timeout`, `-c`/`--conversation` resume, text or `--output-format json` (incl. `spendWarnings`).
 * Management commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`.
 
-Not testable by a user yet: interactive TUI / slash commands, spend caps, Desktop App / Remote Control Web UI, review/security-review workflows, Agent Blame, multi-agent, browser, voice/remote.
+Not testable by a user yet: interactive TUI / slash commands, spend-cap pause banner UI, Desktop App / Remote Control Web UI, review/security-review workflows, Agent Blame, multi-agent, browser, voice/remote.
 
 ### 5.2 Immediate next slice
 
-**A1 — PRD-OSS-005 Spend circuit breakers** (front of queue):
-* Load `spendCaps.{perTurnUsd, perSessionUsd, dailyUsd}` from `cli/settings.json` (FSD §5.2), `--max-spend`, `GG_MAX_SPEND_USD`; add the PRD's per-conversation/rolling 24h/monthly scopes and token-ceiling option (spec stores USD keys under `spendCaps`; extend schema per PRD).
-* Check before a turn is enqueued/run (`Agent.RunTurn`), pause cleanly with resume/adjust-cap state (never destructive failure), soft warning threshold before hard pause.
-* Tests: caps off by default, each scope triggers/pauses, resume clears, ledger totals include past sessions for daily, secrets scan.
+**A1 — PRD-OSS-005 Spend circuit breakers:** implemented in the working tree (headless USD caps + warnings + clean pause/resume; open items: monthly/token ceilings, interactive banner, `/cost cap`). **Next: A2** — finish context/compaction/router gaps:
+* Interactive `Ask Before Compacting` choices (Compact Now / Summarize Partial Range / Continue Without Compacting) instead of headless-only pause; `/compact` slash.
+* Record compaction summary token usage in the cost ledger and update `conversation.state.summary`.
+* Extend `Auto` classifier inputs (FSD §7.5: transcript token length, slash command, tool/diff presence, error stack traces) and `openrouter/auto` delegation (PRD-MOD-004).
+* Tests: Ask choice paths, summary usage ledger entry, classifier input cases, `openrouter/auto` config path.
 
 ### 5.3 Roadmap to CLI MVP (ordered slices)
 
@@ -474,7 +475,7 @@ Not testable by a user yet: interactive TUI / slash commands, spend caps, Deskto
 
 | Step | Slice | Spec refs | Depends on |
 | :--- | :--- | :--- | :--- |
-| **A1** | Spend circuit breakers | PRD-OSS-005, FSD §3.2/§5.2 | — (next) |
+| **A1** | Spend circuit breakers (USD caps, 80% warnings, clean pause/resume; monthly/token ceilings + banner open) | PRD-OSS-005, FSD §3.2/§5.2 | — implemented (working tree) |
 | **A2** | Finish context/compaction/router gaps: interactive `Ask` choices (Compact Now / Summarize Partial Range / Continue), summary usage in ledger + `state.summary`; Auto classifier FSD inputs + `openrouter/auto` delegation | PRD-MOD-003, PRD-MOD-004, FSD §7.5 | — |
 | **A3** | Settings + flags parity: reconcile `permissions` path (`cli/settings.json` per FSD §5.2), settings read/write for all §5.2 keys (`localMaxConcurrency`, `checkpoints`, `agentBlame`, `shell`, `offlineMode`, `model`, `agentMode`, `toolPermission`, …), startup flags `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--agent`, `--add-dir`, `--project`/`--new-project`/`--log-file`, `--server`/`--no-server`, `stream-json` formats | FSD §3.2, §5.2 | — |
 | **A4** | Daemon/security gaps: `gg server` injection of `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` + attach; `DeleteConversation` orphan checkpoint cleanup; `gg local` discovery/status; Unix sandbox live verification (macOS/Linux hosts); real OS keyring verification; Restricted Mode gating as loaders land | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings |

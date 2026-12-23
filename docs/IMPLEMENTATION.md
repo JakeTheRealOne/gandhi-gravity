@@ -388,6 +388,33 @@ This file records what has actually been implemented, the decisions behind it, a
 * FSD §5.2 places `permissions` in `~/.gandhi-gravity/cli/settings.json`; `packages/daemon/permissions.go` reads global rules from `~/.gandhi-gravity/config/settings.json`. Decide which side moves in slice A3.
 * FSD heading counts are internally inconsistent with their own tables ("19" subcommands vs 20 rows; "57" slash commands vs 58; "27" flags vs 31 distinct flag names) — `STATUS.md` tracks the table rows verbatim.
 
+### PRD-OSS-005 — Local Spend Circuit Breakers (2026-12-23, working tree, not yet committed)
+
+**Shipped:**
+* `packages/daemon/settings.go` — `SpendCaps{PerTurnUSD, PerSessionUSD, DailyUSD}` (`spendCaps.perTurnUsd/perSessionUsd/dailyUsd`), `SpendWarningPct = 80`, `Validate()`; loaded/validated from `cli/settings.json`.
+* `packages/daemon/spend_caps.go` — `ErrSpendCapPaused`, `SpendCapPauseError{Scope, CapUSD, SpentUSD}` (unwraps to sentinel; message names scope/spent/cap and `--max-spend` resume hint), `SpendWarning`, evaluation against the cost ledger.
+* `packages/daemon/agent.go` — `AgentOptions.SpendCaps`, `TurnResult.SpendWarnings`, pre-turn check before conversation creation/provider calls, pre-iteration check, post-usage check; pause before tool execution when a cap is reached.
+* `packages/cli/internal/agentcmd/agent.go` — `--max-spend`, `GG_MAX_SPEND_USD`, text-mode stderr warning lines, JSON passes `spendWarnings` through; usage/env docs updated.
+* Tests: `spend_caps_test.go`, `settings_test.go` additions, `agentcmd/agent_test.go` `TestHeadlessSpendCapsPauseWarnAndResume`.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Off by default:** all-zero `spendCaps` skips ledger reads entirely. Range validation: each cap finite and `0..1,000,000` USD; wrong JSON type is `ErrCorrupt`, out-of-range/negative is `ErrInvalidInput`; `NewAgent` validates too.
+* **Scope semantics (USD):** `perTurnUsd` = cumulative `TurnResult.CostUSD` within one `RunTurn`; `perSessionUsd` = sum of ledger entries for the current conversation (including prior turns; empty/conversation-less session = 0); `dailyUsd` = sum of all ledger entries with `CreatedAt >= store.now() - 24h` (rolling 24h). Session = conversation (consistent with `gg cost --session`).
+* **When checked:** (1) pre-turn after model resolution/offline validation, before creating a conversation, appending the prompt, checkpointing, or calling the provider; (2) top of each tool iteration before `Chat`; (3) after each `RecordUsage` — if a cap is reached and the reply asks for tools, the turn pauses before executing tools; a final plain-text reply is returned with warnings even if that call crossed the cap (the next turn pauses at check (1)). Pause is a clean error: conversation, prompt/transcript, and recorded ledger entries remain intact; raising the cap and rerunning resumes (never a lockout).
+* **Warnings:** when spent is `>= 80%` of an active cap and `< cap`, a `SpendWarning{Scope, CapUSD, SpentUSD}` is appended once per scope per turn (deduped); headless text mode prints one stderr line per warning, JSON includes `spendWarnings`.
+* **Ephemeral override:** `--max-spend` beats `GG_MAX_SPEND_USD`; either replaces `spendCaps.perSessionUsd` for that run (`0` turns the session cap off; other caps still come from settings). Negative, non-numeric, NaN/Inf, or > 1,000,000 exits 2 with usage error.
+* **Error text formatting:** `formatUSD` shows cents (`$2.00`) for >= $1, 4 decimals below $1, 6 decimals below $0.01 so sub-cent test caps stay legible.
+* **shortcut:** `checkSpendCaps` sums ledger entries in Go (`ListLedgerEntries`) on every check; switch to an indexed SQL `SUM` when ledgers grow large.
+* **Check ordering with Compaction:** spend cap check happens before the context-compaction check, so a paused turn does not trigger compaction or checkpoints.
+
+**Deferred / follow-ups:**
+* PRD-OSS-005's rolling-monthly scope and token-ceiling option are not in the FSD §5.2 `spendCaps` schema; not implemented (would need schema update first).
+* Interactive `Resume / Adjust Cap` (or `Resume (+$x)` / `Switch to Local Model`) banner (CMP-08) and `/cost cap <$>` / `reset-cap` slash are pending (UI and slash runtime not built); headless keeps the conversation intact and resumes when the user raises `--max-spend`/settings.
+* Per-session resume extension is not persisted; raising the cap in settings/flag is required to continue.
+* No session/daily token counters surfaced in `gg cost`.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` pass; `CGO_ENABLED=1 go test -race -count=1 ./packages/daemon/... ./packages/cli/internal/agentcmd/...` pass. Live smoke with NeuralWatt key: first turn returned answer at $0.000021 with sub-cent cap; second turn paused `spend cap reached (perSessionUsd): $0.000020 used of $0.000001 cap` exit 1; resumed with `--max-spend 0.50` exit 0.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)
@@ -427,9 +454,10 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 8. ~~`gg server` + CLI management commands (`gg models`, `gg cost`, `gg checkpoints`, `gg conversations`, `-c` resume)~~ — done (`f5e7bea`); daemon attachment/env injection still deferred.
 9. ~~`Auto` complexity routing + local GPU concurrency governor (PRD-MOD-002/004)~~ — done (`33bac89`, heuristic + per-process governor; settings/CLI wiring deferred).
 10. ~~Context/compaction policy + pinned global rules (PRD-MOD-003)~~ — done (`d13b966`); interactive Ask prompt and `/compact` still deferred.
-11. **Next (A1):** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume.
-12. **CLI MVP path:** A2 context/compaction/router gaps → A3 settings + flags parity → A4 daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
-13. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
-14. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
+11. ~~**A1:** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume~~ — implemented in working tree (see slice above); monthly/token ceilings + banner remain open.
+12. **Next (A2):** context/compaction/router gaps — interactive Ask choices, summary usage in cost ledger + `state.summary`, Auto classifier FSD §7.5 inputs + `openrouter/auto` delegation.
+13. **CLI MVP path:** A3 settings + flags parity → A4 daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+14. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
+15. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 
 Full slice details, dependencies, and gate definitions live in `STATUS.md` §5.1–§5.5.

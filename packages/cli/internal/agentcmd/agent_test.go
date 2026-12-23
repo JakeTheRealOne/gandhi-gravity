@@ -523,3 +523,66 @@ func TestHeadlessCompactionFlagsAndModes(t *testing.T) {
 		t.Fatalf("bad env exit=%d stderr=%q", code, errOut)
 	}
 }
+
+func TestHeadlessSpendCapsPauseWarnAndResume(t *testing.T) {
+	env := setupHeadless(t)
+	settingsDir := filepath.Join(os.Getenv("HOME"), ".gandhi-gravity", "cli")
+	if err := os.MkdirAll(settingsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSettings := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Invalid flag/env values are usage errors.
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model", "--max-spend", "-1"); code != 2 || !strings.Contains(errOut, "--max-spend") {
+		t.Fatalf("negative --max-spend exit=%d stderr=%q", code, errOut)
+	}
+	t.Setenv("GG_MAX_SPEND_USD", "abc")
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model"); code != 2 || !strings.Contains(errOut, "GG_MAX_SPEND_USD") {
+		t.Fatalf("bad env exit=%d stderr=%q", code, errOut)
+	}
+	t.Setenv("GG_MAX_SPEND_USD", "")
+	t.Setenv("GG_OFFLINE", "")
+
+	// $0.00014 per turn (100 in * $1/M + 20 out * $2/M).
+	writeSettings(`{"spendCaps":{"perSessionUsd":0.00005}}`)
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "first", "--model", "openai/test-model"); code != 0 {
+		t.Fatalf("first turn exit=%d stderr=%q", code, errOut)
+	}
+	code, _, errOut := runHeadless(t, env.ws, "-p", "second", "-c", "--model", "openai/test-model")
+	if code != 1 || !strings.Contains(errOut, "spend cap reached (perSessionUsd)") {
+		t.Fatalf("paused turn exit=%d stderr=%q", code, errOut)
+	}
+	// Raising the ephemeral cap resumes the same conversation; the flag beats env.
+	t.Setenv("GG_MAX_SPEND_USD", "not-a-number")
+	code, out, errOut := runHeadless(t, env.ws, "-p", "second", "-c", "--model", "openai/test-model", "--max-spend", "1")
+	t.Setenv("GG_MAX_SPEND_USD", "")
+	if code != 0 || !strings.Contains(out, "hello json") {
+		t.Fatalf("resume exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+
+	// 80% soft warning: $0.00014 is 87.5% of a $0.00016 per-turn cap.
+	writeSettings(`{"spendCaps":{"perTurnUsd":0.00016}}`)
+	code, out, errOut = runHeadless(t, env.ws, "-p", "warn text", "--model", "openai/test-model")
+	if code != 0 || !strings.Contains(errOut, "spend warning: perTurnUsd") {
+		t.Fatalf("warning text exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	code, out, errOut = runHeadless(t, env.ws, "-p", "warn json", "--model", "openai/test-model", "--output-format", "json")
+	if code != 0 {
+		t.Fatalf("warning json exit=%d stderr=%q", code, errOut)
+	}
+	var parsed daemon.TurnResult
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("json: %v", err)
+	}
+	if len(parsed.SpendWarnings) != 1 || parsed.SpendWarnings[0].Scope != "perTurnUsd" {
+		t.Fatalf("spendWarnings=%+v", parsed.SpendWarnings)
+	}
+	if strings.Contains(out+errOut, testSecret) {
+		t.Fatal("secret leaked")
+	}
+}

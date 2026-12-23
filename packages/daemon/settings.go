@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -102,15 +103,43 @@ func ParseAutoCompact(raw string) (mode string, thresholdPct int, err error) {
 	return "", 0, fmt.Errorf("%w: auto-compact must be <50-95>%%, ask, or off", ErrInvalidInput)
 }
 
+// SpendCaps are the optional USD spend circuit breakers (PRD-OSS-005,
+// FSD §5.2). Zero disables a cap; all caps are off by default.
+type SpendCaps struct {
+	PerTurnUSD    float64 `json:"perTurnUsd,omitempty"`
+	PerSessionUSD float64 `json:"perSessionUsd,omitempty"`
+	DailyUSD      float64 `json:"dailyUsd,omitempty"`
+}
+
+// SpendWarningPct is the percentage of an active cap at which a soft warning
+// is emitted before the hard pause (PRD-OSS-005).
+const SpendWarningPct = 80
+
+const maxSpendCapUSD = 1_000_000
+
+// Validate checks the caps are finite and within [0, maxSpendCapUSD].
+func (c SpendCaps) Validate() error {
+	for _, v := range []struct {
+		name string
+		val  float64
+	}{{"perTurnUsd", c.PerTurnUSD}, {"perSessionUsd", c.PerSessionUSD}, {"dailyUsd", c.DailyUSD}} {
+		if math.IsNaN(v.val) || math.IsInf(v.val, 0) || v.val < 0 || v.val > maxSpendCapUSD {
+			return fmt.Errorf("%w: spendCaps.%s must be 0-%d USD", ErrInvalidInput, v.name, maxSpendCapUSD)
+		}
+	}
+	return nil
+}
+
 // CLISettings holds the subset of ~/.gandhi-gravity/cli/settings.json owned by
-// the context/compaction policy. Other keys are ignored when reading so the
-// shared sparse settings file can hold unrelated CLI/trust fields.
+// the context/compaction policy and spend caps. Other keys are ignored when
+// reading so the shared sparse settings file can hold unrelated CLI/trust fields.
 type CLISettings struct {
-	ContextCeiling         int64  `json:"contextCeiling,omitempty"`
-	CompactionMode         string `json:"compactionMode,omitempty"`
-	CompactionThresholdPct int    `json:"compactionThresholdPct,omitempty"`
-	CompactionModel        string `json:"compactionModel,omitempty"`
-	MaxRuleBytes           int    `json:"maxRuleBytes,omitempty"`
+	ContextCeiling         int64     `json:"contextCeiling,omitempty"`
+	CompactionMode         string    `json:"compactionMode,omitempty"`
+	CompactionThresholdPct int       `json:"compactionThresholdPct,omitempty"`
+	CompactionModel        string    `json:"compactionModel,omitempty"`
+	MaxRuleBytes           int       `json:"maxRuleBytes,omitempty"`
+	SpendCaps              SpendCaps `json:"spendCaps,omitempty"`
 }
 
 func (s CLISettings) Compaction() CompactionConfig {
@@ -177,6 +206,9 @@ func (f *CLISettingsFile) Load() (CLISettings, error) {
 	s.CompactionThresholdPct = cfg.ThresholdPct
 	s.CompactionModel = cfg.Model
 	s.MaxRuleBytes = cfg.MaxRuleBytes
+	if err := s.SpendCaps.Validate(); err != nil {
+		return CLISettings{}, err
+	}
 	return s, nil
 }
 

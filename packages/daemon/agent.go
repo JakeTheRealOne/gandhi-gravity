@@ -52,7 +52,8 @@ type AgentOptions struct {
 	SystemPrompt        string
 	LocalMaxConcurrency int // local GPU concurrency limit; 0 = 1, values > 32 are clamped to 32
 	Compaction          CompactionConfig
-	GlobalRulesDir      string // pinned AGENTS.md/GANDHI.md dir; default ~/.gandhi-gravity/config
+	GlobalRulesDir      string    // pinned AGENTS.md/GANDHI.md dir; default ~/.gandhi-gravity/config
+	SpendCaps           SpendCaps // optional USD spend circuit breakers (PRD-OSS-005)
 }
 
 // Agent runs single-turn prompt execution: model calls, tool-call round trips
@@ -68,6 +69,7 @@ type Agent struct {
 	localGPU       *LocalGPUGovernor
 	compaction     CompactionConfig
 	globalRulesDir string
+	spendCaps      SpendCaps
 }
 
 func NewAgent(opts AgentOptions) (*Agent, error) {
@@ -101,6 +103,9 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := opts.SpendCaps.Validate(); err != nil {
+		return nil, err
+	}
 	return &Agent{
 		store:          opts.Store,
 		models:         opts.Models,
@@ -112,6 +117,7 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 		localGPU:       governor,
 		compaction:     compaction,
 		globalRulesDir: opts.GlobalRulesDir,
+		spendCaps:      opts.SpendCaps,
 	}, nil
 }
 
@@ -124,20 +130,21 @@ type TurnInput struct {
 }
 
 type TurnResult struct {
-	ConversationID string       `json:"conversationId,omitempty"`
-	Text           string       `json:"text"`
-	Reasoning      string       `json:"reasoning,omitempty"`
-	StopReason     string       `json:"stopReason,omitempty"`
-	ModelID        string       `json:"model"`
-	Provider       string       `json:"provider,omitempty"`
-	Auto           bool         `json:"auto"`
-	Attribution    string       `json:"attribution,omitempty"`
-	Usage          vault.Usage  `json:"usage"`
-	CostUSD        float64      `json:"costUsd"`
-	Iterations     int          `json:"iterations"`
-	Compacted      bool         `json:"compacted,omitempty"`
-	ToolResults    []ToolResult `json:"toolResults,omitempty"`
-	Checkpoints    []string     `json:"checkpointIds,omitempty"`
+	ConversationID string         `json:"conversationId,omitempty"`
+	Text           string         `json:"text"`
+	Reasoning      string         `json:"reasoning,omitempty"`
+	StopReason     string         `json:"stopReason,omitempty"`
+	ModelID        string         `json:"model"`
+	Provider       string         `json:"provider,omitempty"`
+	Auto           bool           `json:"auto"`
+	Attribution    string         `json:"attribution,omitempty"`
+	Usage          vault.Usage    `json:"usage"`
+	CostUSD        float64        `json:"costUsd"`
+	Iterations     int            `json:"iterations"`
+	Compacted      bool           `json:"compacted,omitempty"`
+	SpendWarnings  []SpendWarning `json:"spendWarnings,omitempty"`
+	ToolResults    []ToolResult   `json:"toolResults,omitempty"`
+	Checkpoints    []string       `json:"checkpointIds,omitempty"`
 }
 
 // RunTurn executes one prompt turn. A pre-turn checkpoint is taken before the
@@ -190,6 +197,16 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			}
 		}
 	}
+	// Spend caps are checked before the turn starts (FSD §1.1) so an existing
+	// conversation or daily cap pauses cleanly without creating a thread or
+	// calling the provider.
+	preWarnings, prePause, spendErr := a.checkSpendCaps(convID, 0)
+	if spendErr != nil {
+		return TurnResult{}, spendErr
+	}
+	if prePause != nil {
+		return TurnResult{}, prePause
+	}
 	if convID == "" {
 		modelSetting := "auto"
 		if requested != "auto" {
@@ -214,6 +231,8 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	if auto {
 		res.Attribution = "Auto -> " + profile.ID
 	}
+	seenWarnings := map[string]bool{}
+	appendSpendWarnings(&res, seenWarnings, preWarnings)
 
 	history, err := a.store.ReadTranscript(convID)
 	if err != nil {
@@ -319,6 +338,14 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	messages = append(messages, vault.ChatMessage{Role: "user", Content: in.Prompt})
 	preToolCheckpointDone := false
 	for iter := 0; iter < a.maxIterations; iter++ {
+		warnings, pause, spendErr := a.checkSpendCaps(convID, res.CostUSD)
+		if spendErr != nil {
+			return res, spendErr
+		}
+		appendSpendWarnings(&res, seenWarnings, warnings)
+		if pause != nil {
+			return res, pause
+		}
 		req := buildAgentChatRequest(profile, messages, toolDefs)
 		var resp vault.ChatResponse
 		var err error
@@ -350,6 +377,11 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			return res, err
 		}
 		res.CostUSD += entry.CostUSD
+		warnings, pause, spendErr = a.checkSpendCaps(convID, res.CostUSD)
+		if spendErr != nil {
+			return res, spendErr
+		}
+		appendSpendWarnings(&res, seenWarnings, warnings)
 
 		if len(resp.ToolCalls) == 0 {
 			text := resp.Text
@@ -362,6 +394,11 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			res.Text = text
 			res.Reasoning = resp.Reasoning
 			return res, nil
+		}
+		// Pause before executing tools or the next model call once a cap is
+		// reached; the reply's cost is already recorded and the transcript intact.
+		if pause != nil {
+			return res, pause
 		}
 		if a.tools == nil || len(toolDefs) == 0 {
 			return res, ErrToolsUnavailable

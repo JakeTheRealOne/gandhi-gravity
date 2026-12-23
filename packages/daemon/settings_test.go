@@ -118,6 +118,51 @@ func TestParseAutoCompact(t *testing.T) {
 	}
 }
 
+func TestSpendCapsSettingsParseAndValidate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(path, []byte(`{"spendCaps":{"perTurnUsd":1.5,"perSessionUsd":5,"dailyUsd":20.25},"trustedWorkspaces":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := OpenCLISettings(CLISettingsOptions{Path: path})
+	s, err := f.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.SpendCaps.PerTurnUSD != 1.5 || s.SpendCaps.PerSessionUSD != 5 || s.SpendCaps.DailyUSD != 20.25 {
+		t.Fatalf("spendCaps = %+v", s.SpendCaps)
+	}
+	// Missing spendCaps stays off (all zero).
+	missing, _ := OpenCLISettings(CLISettingsOptions{Path: filepath.Join(dir, "none.json")})
+	ms, err := missing.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms.SpendCaps != (SpendCaps{}) {
+		t.Fatalf("default spendCaps = %+v", ms.SpendCaps)
+	}
+	cases := []struct {
+		name string
+		raw  string
+		want error
+	}{
+		{"wrong type", `{"spendCaps":{"perTurnUsd":"1"}}`, ErrCorrupt},
+		{"negative turn", `{"spendCaps":{"perTurnUsd":-1}}`, ErrInvalidInput},
+		{"negative session", `{"spendCaps":{"perSessionUsd":-0.01}}`, ErrInvalidInput},
+		{"daily too large", `{"spendCaps":{"dailyUsd":1000001}}`, ErrInvalidInput},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".json")
+		if err := os.WriteFile(p, []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, _ := OpenCLISettings(CLISettingsOptions{Path: p})
+		if _, err := f.Load(); !errors.Is(err, tc.want) {
+			t.Errorf("%s: err=%v want %v", tc.name, err, tc.want)
+		}
+	}
+}
+
 func TestLoadPinnedGlobalRules(t *testing.T) {
 	dir := t.TempDir()
 	rules, err := loadPinnedGlobalRules(dir, 1024)

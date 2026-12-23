@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -31,11 +32,12 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --shell <shell>                 run_command shell: auto, pwsh, powershell, bash, zsh, wsl, or a path.
   --context-size <tokens>         Override the effective context ceiling (0 = use model profile).
   --auto-compact <85%|ask|off>    Compaction policy (default from settings.json: auto at 85%).
+  --max-spend <usd>               Ephemeral hard-pause session spend cap in USD (0 = off).
   --disable-slash-commands        Pass leading "/" prompts literally (slash commands are not implemented yet).
   --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
   -h, --help                      Show this help.
 
-Environment: GG_VAULT_PASSPHRASE_FILE, GG_OFFLINE=1, GG_CONTEXT_SIZE, GG_AUTO_COMPACT.
+Environment: GG_VAULT_PASSPHRASE_FILE, GG_OFFLINE=1, GG_CONTEXT_SIZE, GG_AUTO_COMPACT, GG_MAX_SPEND_USD.
 `
 
 func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -44,7 +46,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
 
-	var prompt, model, conversation, outputFormat, inputFormat, shell, autoCompact string
+	var prompt, model, conversation, outputFormat, inputFormat, shell, autoCompact, maxSpend string
 	var timeout time.Duration
 	var contextSize int64
 	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv bool
@@ -63,6 +65,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.StringVar(&shell, "shell", "auto", "")
 	fs.Int64Var(&contextSize, "context-size", 0, "")
 	fs.StringVar(&autoCompact, "auto-compact", "", "")
+	fs.StringVar(&maxSpend, "max-spend", "", "")
 	fs.BoolVar(&disableSlash, "disable-slash-commands", false, "")
 	fs.BoolVar(&skipPermissions, "dangerously-skip-permissions", false, "")
 
@@ -129,6 +132,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		cwd = wd
 	}
 	compaction, code := resolveCompactionConfig(contextSize, contextSizeSet, autoCompact, stderr)
+	if code != 0 {
+		return code
+	}
+	spendCaps, code := resolveSpendCaps(maxSpend, stderr)
 	if code != 0 {
 		return code
 	}
@@ -214,6 +221,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		Tools:       tools,
 		Checkpoints: checkpoints,
 		Compaction:  compaction,
+		SpendCaps:   spendCaps,
 	})
 	if err != nil {
 		return fail(stderr, err)
@@ -248,6 +256,9 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprint(stdout, res.Text)
 	} else {
 		fmt.Fprintln(stdout, res.Text)
+	}
+	for _, w := range res.SpendWarnings {
+		fmt.Fprintf(stderr, "gg: spend warning: %s at %.0f%% (spent $%.6f USD, cap $%.6f USD)\n", w.Scope, w.SpentUSD/w.CapUSD*100, w.SpentUSD, w.CapUSD)
 	}
 	badge := res.Attribution
 	if badge == "" {
@@ -311,6 +322,40 @@ func resolveCompactionConfig(contextSize int64, contextSizeSet bool, autoCompact
 		return daemon.CompactionConfig{}, 2
 	}
 	return cfg, 0
+}
+
+// resolveSpendCaps merges spendCaps from settings.json with GG_MAX_SPEND_USD
+// and --max-spend (flag wins). The ephemeral max-spend override replaces
+// spendCaps.perSessionUsd for this run; 0 turns that session cap off.
+func resolveSpendCaps(maxSpend string, stderr io.Writer) (daemon.SpendCaps, int) {
+	f, err := daemon.OpenCLISettings(daemon.CLISettingsOptions{})
+	if err != nil {
+		fmt.Fprintf(stderr, "gg: %v\n", err)
+		return daemon.SpendCaps{}, 1
+	}
+	s, err := f.Load()
+	if err != nil {
+		fmt.Fprintf(stderr, "gg: %v\n", err)
+		return daemon.SpendCaps{}, 1
+	}
+	caps := s.SpendCaps
+	raw, source := strings.TrimSpace(os.Getenv("GG_MAX_SPEND_USD")), "GG_MAX_SPEND_USD"
+	if strings.TrimSpace(maxSpend) != "" {
+		raw, source = strings.TrimSpace(maxSpend), "--max-spend"
+	}
+	if raw != "" {
+		usd, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(usd) || math.IsInf(usd, 0) || usd < 0 {
+			fmt.Fprintf(stderr, "gg: invalid %s %q: must be a non-negative USD amount\n", source, raw)
+			return daemon.SpendCaps{}, 2
+		}
+		caps.PerSessionUSD = usd
+	}
+	if err := caps.Validate(); err != nil {
+		fmt.Fprintf(stderr, "gg: %v\n", err)
+		return daemon.SpendCaps{}, 2
+	}
+	return caps, 0
 }
 
 func fail(stderr io.Writer, err error) int {
