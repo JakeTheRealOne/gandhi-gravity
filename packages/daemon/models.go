@@ -150,7 +150,7 @@ func (r *ModelRegistry) loadLocked() (ModelsConfig, error) {
 }
 
 // Save atomically validates and writes models.json (0600).
-// shortcut: concurrent models.json edits are last-writer-wins across processes; add a lock file if parallel CLI/daemon edits become common.
+// shortcut: save is advisory-locked and atomic, but load-modify-save sequences in separate processes can still lose updates.
 func (r *ModelRegistry) Save(cfg ModelsConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -166,34 +166,12 @@ func (r *ModelRegistry) saveLocked(cfg ModelsConfig) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(r.dir, 0o700); err != nil {
-		return fmt.Errorf("daemon: create config directory: %w", err)
-	}
-	tmp, err := os.CreateTemp(r.dir, ".models.json.tmp-*")
-	if err != nil {
-		return fmt.Errorf("daemon: create temp models.json: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("daemon: protect temp models.json: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return fmt.Errorf("daemon: write models.json: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("daemon: sync models.json: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, r.path); err != nil {
-		return fmt.Errorf("daemon: replace models.json: %w", err)
-	}
-	return nil
+	return WithFileLock(r.path, func() error {
+		if err := AtomicWriteFile(r.path, data, 0o600); err != nil {
+			return fmt.Errorf("daemon: write models.json: %w", err)
+		}
+		return nil
+	})
 }
 
 func (r *ModelRegistry) List() ([]ModelProfile, error) {

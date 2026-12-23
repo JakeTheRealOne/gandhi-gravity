@@ -450,102 +450,68 @@ func cliSettingsPath() (string, error) {
 	return filepath.Join(home, ".gandhi-gravity", "cli", "settings.json"), nil
 }
 
-func readSettingsMap() (string, map[string]json.RawMessage, error) {
-	path, err := cliSettingsPath()
-	if err != nil {
-		return "", nil, err
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return path, map[string]json.RawMessage{}, nil
-		}
-		return "", nil, err
-	}
-	doc := map[string]json.RawMessage{}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		backup := fmt.Sprintf("%s.corrupted.%d", path, time.Now().Unix())
-		_ = os.Rename(path, backup)
-		return path, map[string]json.RawMessage{}, nil
-	}
-	return path, doc, nil
-}
-
-func writeSettingsMap(path string, doc map[string]json.RawMessage) error {
-	data, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".gg-settings-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
-}
+var errSlashRuleNotFound = errors.New("rule not found")
 
 func runCostCap(env Env, args []string) int {
-	path, doc, err := readSettingsMap()
+	path, err := cliSettingsPath()
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "slash /cost: %v\n", err)
 		return 1
 	}
-	caps := map[string]any{}
-	if raw, ok := doc["spendCaps"]; ok {
-		_ = json.Unmarshal(raw, &caps)
-	}
-	if args[0] == "reset-cap" {
+	reset := args[0] == "reset-cap"
+	var capUSD float64
+	if reset {
 		if len(args) != 1 {
 			fmt.Fprintln(env.Stderr, "slash /cost: reset-cap takes no arguments")
 			return 2
 		}
-		caps["perSessionUsd"] = 0
-		raw, _ := json.Marshal(caps)
-		doc["spendCaps"] = raw
-		if err := writeSettingsMap(path, doc); err != nil {
-			fmt.Fprintf(env.Stderr, "slash /cost: %v\n", err)
-			return 1
+	} else {
+		if len(args) != 2 {
+			fmt.Fprintln(env.Stderr, "slash /cost: usage: /cost cap <usd> | /cost reset-cap")
+			return 2
 		}
-		fmt.Fprintln(env.Stdout, "Session spend cap reset (perSessionUsd=0).")
-		return 0
+		val, perr := strconv.ParseFloat(args[1], 64)
+		if perr != nil || !(val > 0) || val > 1_000_000 || math.IsNaN(val) || math.IsInf(val, 0) {
+			fmt.Fprintf(env.Stderr, "slash /cost: invalid cap %q (must be a positive USD amount up to 1000000)\n", args[1])
+			return 2
+		}
+		capUSD = val
 	}
-	if len(args) != 2 {
-		fmt.Fprintln(env.Stderr, "slash /cost: usage: /cost cap <usd> | /cost reset-cap")
-		return 2
-	}
-	val, err := strconv.ParseFloat(args[1], 64)
-	if err != nil || !(val > 0) || val > 1_000_000 || math.IsNaN(val) || math.IsInf(val, 0) {
-		fmt.Fprintf(env.Stderr, "slash /cost: invalid cap %q (must be a positive USD amount up to 1000000)\n", args[1])
-		return 2
-	}
-	caps["perSessionUsd"] = val
-	raw, _ := json.Marshal(caps)
-	doc["spendCaps"] = raw
-	if err := writeSettingsMap(path, doc); err != nil {
+	err = daemon.UpdateJSONFile(path, func(doc map[string]json.RawMessage) error {
+		caps := map[string]any{}
+		if raw, ok := doc["spendCaps"]; ok {
+			_ = json.Unmarshal(raw, &caps)
+		}
+		if reset {
+			caps["perSessionUsd"] = 0
+		} else {
+			caps["perSessionUsd"] = capUSD
+		}
+		raw, err := json.Marshal(caps)
+		if err != nil {
+			return err
+		}
+		doc["spendCaps"] = raw
+		return nil
+	})
+	if err != nil {
 		fmt.Fprintf(env.Stderr, "slash /cost: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(env.Stdout, "Session spend cap set to $%.2f (perSessionUsd).\n", val)
+	if reset {
+		fmt.Fprintln(env.Stdout, "Session spend cap reset (perSessionUsd=0).")
+	} else {
+		fmt.Fprintf(env.Stdout, "Session spend cap set to $%.2f (perSessionUsd).\n", capUSD)
+	}
 	return 0
 }
 
 func runPermissionsEdit(env Env, args []string) int {
+	path, err := cliSettingsPath()
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "slash /permissions: %v\n", err)
+		return 1
+	}
 	action := strings.ToLower(args[0])
 	if action == "remove" {
 		if len(args) < 2 || strings.TrimSpace(strings.Join(args[1:], " ")) == "" {
@@ -553,34 +519,38 @@ func runPermissionsEdit(env Env, args []string) int {
 			return 2
 		}
 		rule := strings.TrimSpace(strings.Join(args[1:], " "))
-		path, doc, err := readSettingsMap()
-		if err != nil {
-			fmt.Fprintf(env.Stderr, "slash /permissions: %v\n", err)
-			return 1
-		}
-		perms := map[string][]string{}
-		if raw, ok := doc["permissions"]; ok {
-			_ = json.Unmarshal(raw, &perms)
-		}
-		removed := false
-		for _, k := range []string{"deny", "ask", "allow"} {
-			out := perms[k][:0]
-			for _, r := range perms[k] {
-				if r == rule {
-					removed = true
-					continue
-				}
-				out = append(out, r)
+		err = daemon.UpdateJSONFile(path, func(doc map[string]json.RawMessage) error {
+			perms := map[string][]string{}
+			if raw, ok := doc["permissions"]; ok {
+				_ = json.Unmarshal(raw, &perms)
 			}
-			perms[k] = out
-		}
-		if !removed {
+			removed := false
+			for _, k := range []string{"deny", "ask", "allow"} {
+				out := perms[k][:0]
+				for _, r := range perms[k] {
+					if r == rule {
+						removed = true
+						continue
+					}
+					out = append(out, r)
+				}
+				perms[k] = out
+			}
+			if !removed {
+				return errSlashRuleNotFound
+			}
+			raw, err := json.Marshal(perms)
+			if err != nil {
+				return err
+			}
+			doc["permissions"] = raw
+			return nil
+		})
+		if errors.Is(err, errSlashRuleNotFound) {
 			fmt.Fprintf(env.Stderr, "slash /permissions: rule %q not found in global settings\n", rule)
 			return 1
 		}
-		raw, _ := json.Marshal(perms)
-		doc["permissions"] = raw
-		if err := writeSettingsMap(path, doc); err != nil {
+		if err != nil {
 			fmt.Fprintf(env.Stderr, "slash /permissions: %v\n", err)
 			return 1
 		}
@@ -600,27 +570,28 @@ func runPermissionsEdit(env Env, args []string) int {
 		fmt.Fprintln(env.Stderr, "slash /permissions: invalid rule")
 		return 2
 	}
-	path, doc, err := readSettingsMap()
-	if err != nil {
-		fmt.Fprintf(env.Stderr, "slash /permissions: %v\n", err)
-		return 1
-	}
-	perms := map[string][]string{}
-	if raw, ok := doc["permissions"]; ok {
-		_ = json.Unmarshal(raw, &perms)
-	}
-	exists := false
-	for _, r := range perms[action] {
-		if r == rule {
-			exists = true
+	err = daemon.UpdateJSONFile(path, func(doc map[string]json.RawMessage) error {
+		perms := map[string][]string{}
+		if raw, ok := doc["permissions"]; ok {
+			_ = json.Unmarshal(raw, &perms)
 		}
-	}
-	if !exists {
-		perms[action] = append(perms[action], rule)
-	}
-	raw, _ := json.Marshal(perms)
-	doc["permissions"] = raw
-	if err := writeSettingsMap(path, doc); err != nil {
+		exists := false
+		for _, r := range perms[action] {
+			if r == rule {
+				exists = true
+			}
+		}
+		if !exists {
+			perms[action] = append(perms[action], rule)
+		}
+		raw, err := json.Marshal(perms)
+		if err != nil {
+			return err
+		}
+		doc["permissions"] = raw
+		return nil
+	})
+	if err != nil {
 		fmt.Fprintf(env.Stderr, "slash /permissions: %v\n", err)
 		return 1
 	}

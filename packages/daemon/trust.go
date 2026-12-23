@@ -205,56 +205,31 @@ func (t *WorkspaceTrust) readLocked() ([]string, error) {
 	return out, nil
 }
 
-// shortcut: cross-process trust edits are last-writer-wins; add a lock file if concurrent App/CLI trust changes become common.
 func (t *WorkspaceTrust) writeLocked(entries []string) error {
-	obj := map[string]json.RawMessage{}
-	raw, err := os.ReadFile(t.path)
-	if err == nil {
-		if err := json.Unmarshal(raw, &obj); err != nil {
-			return fmt.Errorf("%w: workspace trust settings: %v", ErrCorrupt, err)
+	return WithFileLock(t.path, func() error {
+		obj := map[string]json.RawMessage{}
+		raw, err := os.ReadFile(t.path)
+		if err == nil {
+			if err := json.Unmarshal(raw, &obj); err != nil {
+				return fmt.Errorf("%w: workspace trust settings: %v", ErrCorrupt, err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("daemon: read workspace trust settings: %w", err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("daemon: read workspace trust settings: %w", err)
-	}
-	cleaned := append([]string(nil), entries...)
-	sort.Strings(cleaned)
-	encoded, err := json.Marshal(cleaned)
-	if err != nil {
-		return err
-	}
-	obj["trustedWorkspaces"] = encoded
-	data, err := json.MarshalIndent(obj, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	dir := filepath.Dir(t.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("daemon: create trust settings directory: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, ".settings.json.tmp-*")
-	if err != nil {
-		return fmt.Errorf("daemon: create temp settings.json: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("daemon: protect temp settings.json: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return fmt.Errorf("daemon: write settings.json: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("daemon: sync settings.json: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, t.path); err != nil {
-		return fmt.Errorf("daemon: replace settings.json: %w", err)
-	}
-	return nil
+		cleaned := append([]string(nil), entries...)
+		sort.Strings(cleaned)
+		encoded, err := json.Marshal(cleaned)
+		if err != nil {
+			return err
+		}
+		obj["trustedWorkspaces"] = encoded
+		data, err := json.MarshalIndent(obj, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := AtomicWriteFile(t.path, append(data, '\n'), 0o600); err != nil {
+			return fmt.Errorf("daemon: write trust settings: %w", err)
+		}
+		return nil
+	})
 }

@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -405,32 +404,21 @@ func (v *Vault) saveLocked(doc *document) error {
 	return nil
 }
 
-// acquireFileLock serializes read-modify-write across processes.
-// shortcut: cross-process lock relies on a lock-file mtime heuristic; swap for OS advisory locks if contention becomes real.
+// acquireFileLock serializes read-modify-write across processes using an OS
+// advisory lock (flock on Unix, LockFileEx on Windows). The lock file is kept
+// in place; the kernel releases the lock on process exit.
 func (v *Vault) acquireFileLock() (func(), error) {
-	lockPath := v.path + ".lock"
 	if err := os.MkdirAll(v.dir, 0o700); err != nil {
 		return nil, fmt.Errorf("vault: create data directory: %w", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
+	release, err := acquireOSLock(v.path + ".lock")
+	if err != nil {
+		if errors.Is(err, ErrLockHeld) {
+			return nil, err
 		}
-		if !errors.Is(err, fs.ErrExist) {
-			return nil, fmt.Errorf("vault: acquire lock: %w", err)
-		}
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 10*time.Second {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return nil, ErrLockHeld
-		}
-		time.Sleep(25 * time.Millisecond)
+		return nil, fmt.Errorf("vault: acquire lock: %w", err)
 	}
+	return release, nil
 }
 
 func (v *Vault) read(fn func(doc *document) error) error {
