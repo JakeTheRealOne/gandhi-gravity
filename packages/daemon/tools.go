@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -88,7 +89,7 @@ type ToolExecutor struct {
 	shellResolver ShellResolverOptions
 	sandbox       *Sandbox
 	now           func() time.Time
-	planOnly      bool
+	planOnly      atomic.Bool
 	extraRoots    []string
 	childEnv      map[string]string
 	provenance    *ProvenanceStore
@@ -126,7 +127,8 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 		}
 		extraRoots = append(extraRoots, resolveSymlinksBestEffort(absRoot))
 	}
-	return &ToolExecutor{
+	planOnly := opts.PlanOnly
+	ex := &ToolExecutor{
 		workspace:     resolveSymlinksBestEffort(abs),
 		permissions:   opts.Permissions,
 		approver:      opts.Approver,
@@ -134,12 +136,16 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 		shellResolver: opts.ShellResolver,
 		sandbox:       opts.Sandbox,
 		now:           now,
-		planOnly:      opts.PlanOnly,
 		extraRoots:    extraRoots,
 		childEnv:      copyStringMap(opts.ChildEnv),
 		provenance:    opts.Provenance,
-	}, nil
+	}
+	ex.planOnly.Store(planOnly)
+	return ex, nil
 }
+
+// SetPlanOnly toggles read-only plan mode at runtime (TUI mode cycling).
+func (e *ToolExecutor) SetPlanOnly(v bool) { e.planOnly.Store(v) }
 
 type toolEnvContextKey struct{}
 
@@ -222,7 +228,7 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolCall) ToolResult {
 	}
 	name := strings.TrimSpace(call.Name)
 	var res ToolResult
-	if e.planOnly && mutatingTool(name) {
+	if e.planOnly.Load() && mutatingTool(name) {
 		res = toolError(fmt.Sprintf("plan mode: %s is blocked in read-only planning mode", name))
 		res.CallID = call.ID
 		res.Name = call.Name

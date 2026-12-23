@@ -367,7 +367,7 @@ func TestHeadlessTimeoutOfflineAndArgErrors(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"input json", []string{"-p", "hi", "--input-format", "json"}, "not implemented"},
+		{"input stream-json", []string{"-p", "hi", "--input-format", "stream-json"}, "not implemented"},
 		{"server attach", []string{"-p", "hi", "--server"}, "not implemented"},
 		{"server conflict", []string{"-p", "hi", "--server", "--no-server"}, "mutually exclusive"},
 		{"bad agent name", []string{"-p", "hi", "--agent", "../evil"}, "invalid --agent"},
@@ -985,5 +985,63 @@ func TestHeadlessBlameDisabledSetting(t *testing.T) {
 	list, err := prov.ListHunks(daemon.BlameFilter{})
 	if err != nil || len(list) != 1 || list[0].FilePath != "note.txt" || list[0].NormalizedLineHashes[0] != daemon.NormalizedLineHash("new") {
 		t.Fatalf("enabled blame hunks = %+v err=%v", list, err)
+	}
+}
+
+func TestHeadlessSlashCommandsAndPlan(t *testing.T) {
+	env := setupHeadless(t)
+	if code, out, errOut := runHeadless(t, env.ws, "-p", "/help", "--model", "openai/test-model"); code != 0 || !strings.Contains(out, "/review") || errOut != "" {
+		t.Fatalf("/help exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "/nope", "--model", "openai/test-model"); code != 2 || !strings.Contains(errOut, "unknown slash command") {
+		t.Fatalf("/nope exit=%d stderr=%q", code, errOut)
+	}
+	if code, out, _ := runHeadless(t, env.ws, "-p", "/model openai/test-model"); code != 0 || !strings.Contains(out, "configured") {
+		t.Fatalf("/model exit=%d out=%q", code, out)
+	}
+	if code, out, _ := runHeadless(t, env.ws, "-p", "/help", "--model", "openai/test-model", "--disable-slash-commands"); code != 0 || out != "hello json\n" {
+		t.Fatalf("disable slash exit=%d out=%q", code, out)
+	}
+	// /plan forces read-only plan mode and blocks mutating tools.
+	env.mu.Lock()
+	env.toolMs = nil
+	env.mu.Unlock()
+	code, out, errOut := runHeadless(t, env.ws, "-p", "/plan write note", "--model", "openai/test-model")
+	if code != 0 || out != "denied final\n" {
+		t.Fatalf("/plan exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	env.mu.Lock()
+	msgs := append([]string(nil), env.toolMs...)
+	env.mu.Unlock()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "plan mode") {
+		t.Fatalf("/plan tool results = %q", msgs)
+	}
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "/plan", "--model", "openai/test-model"); code != 2 || !strings.Contains(errOut, "requires a task") {
+		t.Fatalf("/plan empty exit=%d stderr=%q", code, errOut)
+	}
+}
+
+func TestHeadlessInteractiveFlagValidation(t *testing.T) {
+	env := setupHeadless(t)
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hi", "-i", "hello"); code != 2 || !strings.Contains(errOut, "mutually exclusive") {
+		t.Fatalf("-p/-i conflict exit=%d stderr=%q", code, errOut)
+	}
+	if code, _, errOut := runHeadless(t, env.ws, "-i", ""); code != 2 || !strings.Contains(errOut, "-i requires a prompt") {
+		t.Fatalf("-i empty exit=%d stderr=%q", code, errOut)
+	}
+}
+
+func TestHeadlessInputFormatJSON(t *testing.T) {
+	env := setupHeadless(t)
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"--input-format", "json", "--model", "openai/test-model"}, env.ws, strings.NewReader(`{"prompt":"hello json"}`), &out, &errBuf)
+	if code != 0 || out.String() != "hello json\n" {
+		t.Fatalf("json input exit=%d out=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"--input-format", "json", "--model", "openai/test-model"}, env.ws, strings.NewReader(`not json`), &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "invalid --input-format json") {
+		t.Fatalf("bad json input exit=%d stderr=%q", code, errBuf.String())
 	}
 }

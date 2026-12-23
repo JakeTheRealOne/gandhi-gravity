@@ -699,6 +699,34 @@ func (s *Store) UpdateConversation(conversationID string, a UpdateAnnotations) (
 	return cur, nil
 }
 
+// UpdateConversationContextCeiling updates a conversation's per-thread
+// context ceiling override (0 = use session/model profile, up to 10M).
+func (s *Store) UpdateConversationContextCeiling(conversationID string, ceiling int64) (Conversation, error) {
+	id, err := normalizeID(conversationID, "conversation")
+	if err != nil {
+		return Conversation{}, err
+	}
+	if ceiling < 0 || ceiling > maxContextCeiling {
+		return Conversation{}, fmt.Errorf("%w: context ceiling must be 0-%d", ErrInvalidInput, maxContextCeiling)
+	}
+	now := s.now().UTC()
+	res, err := s.db.Exec(
+		`UPDATE conversations SET context_ceiling = ?, updated_at = ?, update_time = ? WHERE id = ?`,
+		ceiling, now.UnixNano(), now.UnixNano(), id,
+	)
+	if err != nil {
+		return Conversation{}, fmt.Errorf("daemon: update context ceiling: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Conversation{}, err
+	}
+	if n == 0 {
+		return Conversation{}, ErrNotFound
+	}
+	return s.GetConversation(id)
+}
+
 // UpdateConversationSummary stores the latest compaction summary in the
 // conversation's state.summary and bumps update_time.
 func (s *Store) UpdateConversationSummary(conversationID, summary string) error {

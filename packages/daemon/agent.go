@@ -55,6 +55,7 @@ type AgentOptions struct {
 	GlobalRulesDir      string          // pinned AGENTS.md/GANDHI.md dir; default ~/.gandhi-gravity/config
 	SpendCaps           SpendCaps       // optional USD spend circuit breakers (PRD-OSS-005)
 	CompactionAsker     CompactionAsker // interactive compaction choices when compactionMode=ask
+	OnEvent             AgentEventFunc  // optional turn progression callback (TUI/ACP)
 }
 
 // Agent runs single-turn prompt execution: model calls, tool-call round trips
@@ -72,6 +73,7 @@ type Agent struct {
 	globalRulesDir  string
 	spendCaps       SpendCaps
 	compactionAsker CompactionAsker
+	onEvent         AgentEventFunc
 }
 
 func NewAgent(opts AgentOptions) (*Agent, error) {
@@ -121,6 +123,7 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 		globalRulesDir:  opts.GlobalRulesDir,
 		spendCaps:       opts.SpendCaps,
 		compactionAsker: opts.CompactionAsker,
+		onEvent:         opts.OnEvent,
 	}, nil
 }
 
@@ -156,9 +159,27 @@ type TurnResult struct {
 	Checkpoints    []string       `json:"checkpointIds,omitempty"`
 }
 
-// RunTurn executes one prompt turn. A pre-turn checkpoint is taken before the
-// user prompt is recorded, and another before the first mutating tool call.
+// RunTurn executes one prompt turn and emits turn_started / turn_finished
+// progression events when OnEvent is configured.
 func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
+	a.emit(TurnEvent{Type: EventTurnStarted, ConversationID: strings.TrimSpace(in.ConversationID)})
+	res, err := a.runTurn(ctx, in)
+	fin := TurnEvent{
+		Type: EventTurnFinished, ConversationID: res.ConversationID, ModelID: res.ModelID,
+		Provider: res.Provider, Attribution: res.Attribution, Auto: res.Auto,
+		StopReason: res.StopReason, CostUSD: res.CostUSD, Text: res.Text,
+		Compacted: res.Compacted,
+	}
+	if err != nil {
+		fin.Error = err.Error()
+	}
+	a.emit(fin)
+	return res, err
+}
+
+// runTurn executes one prompt turn. A pre-turn checkpoint is taken before the
+// user prompt is recorded, and another before the first mutating tool call.
+func (a *Agent) runTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -239,6 +260,7 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 		return TurnResult{}, spendErr
 	}
 	if prePause != nil {
+		a.emit(TurnEvent{Type: EventPaused, Pause: prePause})
 		return TurnResult{}, prePause
 	}
 	if convID == "" {
@@ -266,7 +288,7 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 		res.Attribution = "Auto -> " + profile.ID
 	}
 	seenWarnings := map[string]bool{}
-	appendSpendWarnings(&res, seenWarnings, preWarnings)
+	a.emitWarnings(&res, seenWarnings, preWarnings)
 
 	history, err := a.store.ReadTranscript(convID)
 	if err != nil {
@@ -364,6 +386,7 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			return res, err
 		}
 		res.Checkpoints = append(res.Checkpoints, cp.ID)
+		a.emit(TurnEvent{Type: EventCheckpoint, ConversationID: res.ConversationID, ModelID: res.ModelID, CheckpointID: cp.ID, TurnIndex: turnIndex})
 	}
 	if _, err := a.store.AppendTranscript(convID, "user", in.Prompt); err != nil {
 		return res, err
@@ -379,8 +402,9 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 		if spendErr != nil {
 			return res, spendErr
 		}
-		appendSpendWarnings(&res, seenWarnings, warnings)
+		a.emitWarnings(&res, seenWarnings, warnings)
 		if pause != nil {
+			a.emit(TurnEvent{Type: EventPaused, ConversationID: res.ConversationID, ModelID: res.ModelID, Pause: pause})
 			return res, pause
 		}
 		req := buildAgentChatRequest(profile, messages, toolDefs, effort, in.ThinkingBudgetTokens)
@@ -414,11 +438,16 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			return res, err
 		}
 		res.CostUSD += entry.CostUSD
+		a.emit(TurnEvent{
+			Type: EventModelCall, ConversationID: res.ConversationID, ModelID: res.ModelID, Provider: res.Provider,
+			Iteration: res.Iterations, StopReason: res.StopReason, CostUSD: entry.CostUSD,
+			Usage: &TurnUsageEvent{InputTokens: resp.Usage.InputTokens, OutputTokens: resp.Usage.OutputTokens, ReasoningTokens: resp.Usage.ReasoningTokens, CacheReadTokens: resp.Usage.CacheReadTokens, CacheWriteTokens: resp.Usage.CacheWriteTokens},
+		})
 		warnings, pause, spendErr = a.checkSpendCaps(convID, res.CostUSD)
 		if spendErr != nil {
 			return res, spendErr
 		}
-		appendSpendWarnings(&res, seenWarnings, warnings)
+		a.emitWarnings(&res, seenWarnings, warnings)
 
 		if len(resp.ToolCalls) == 0 {
 			text := resp.Text
@@ -435,6 +464,7 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 		// Pause before executing tools or the next model call once a cap is
 		// reached; the reply's cost is already recorded and the transcript intact.
 		if pause != nil {
+			a.emit(TurnEvent{Type: EventPaused, ConversationID: res.ConversationID, ModelID: res.ModelID, CostUSD: res.CostUSD, Pause: pause})
 			return res, pause
 		}
 		if a.tools == nil || len(toolDefs) == 0 {
@@ -470,6 +500,7 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 				return res, err
 			}
 			res.Checkpoints = append(res.Checkpoints, cp.ID)
+			a.emit(TurnEvent{Type: EventCheckpoint, ConversationID: res.ConversationID, ModelID: res.ModelID, CheckpointID: cp.ID, TurnIndex: turnIndex})
 			preToolCheckpointDone = true
 		}
 		toolCtx := WithToolEnv(ctx, map[string]string{"GG_CONVERSATION_ID": convID, "GG_PROJECT_ID": conv.ProjectID})
@@ -487,7 +518,13 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			UserPromptExcerpt: TruncateRunes(in.Prompt, blameMaxExcerptRunes),
 			ReasoningDigest:   TruncateRunes(resp.Reasoning, blameMaxReasonRunes),
 		})
+		for _, call := range calls {
+			a.emit(TurnEvent{Type: EventToolCall, ConversationID: res.ConversationID, ModelID: res.ModelID, ToolCallID: call.ID, ToolName: call.Name, ToolArguments: call.Arguments})
+		}
 		results, runErr := a.tools.RunToolCalls(toolCtx, a.store, convID, calls)
+		for _, tr := range results {
+			a.emit(TurnEvent{Type: EventToolResult, ConversationID: res.ConversationID, ModelID: res.ModelID, ToolCallID: tr.CallID, ToolName: tr.Name, ToolOutput: tr.Output, ToolIsError: tr.IsError, ToolDenied: tr.Denied})
+		}
 		res.ToolResults = append(res.ToolResults, results...)
 		transcriptLen += len(calls)
 		if runErr != nil {
@@ -546,6 +583,7 @@ func (a *Agent) compactRange(ctx context.Context, convID string, history []Trans
 		return nil, err
 	}
 	res.Compacted = true
+	a.emit(TurnEvent{Type: EventCompacted, ConversationID: res.ConversationID, ModelID: res.ModelID, Compacted: true})
 	return newHistory, nil
 }
 

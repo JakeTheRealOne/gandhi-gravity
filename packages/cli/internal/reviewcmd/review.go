@@ -110,8 +110,14 @@ func Run(args []string, mode string, cwd string, stdin io.Reader, stdout, stderr
 		fmt.Fprintf(stderr, "gg %s: %v\n", mode, err)
 		return 1
 	}
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		fmt.Fprintf(stderr, "gg %s: %v\n", mode, err)
+		return 1
+	}
+	defer store.Close()
 	report, err := daemon.RunReview(context.Background(), daemon.ReviewOptions{
-		Chat: v, Registry: reg, ModelID: modelID,
+		Chat: v, Registry: reg, ModelID: modelID, Store: store,
 	}, daemon.ReviewTarget{Mode: mode, Workspace: cwd, BaseBranch: baseBranch, Path: pathArg, Stack: stack})
 	if err != nil {
 		fmt.Fprintf(stderr, "gg %s: %v\n", mode, err)

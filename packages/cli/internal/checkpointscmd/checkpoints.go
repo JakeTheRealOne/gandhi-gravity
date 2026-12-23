@@ -59,7 +59,14 @@ func openEngine(cwd string) (*daemon.Store, *daemon.CheckpointEngine, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	eng, err := daemon.NewCheckpointEngine(daemon.CheckpointEngineOptions{Store: store, Workspace: cwd})
+	opts := daemon.CheckpointEngineOptions{Store: store, Workspace: cwd}
+	if f, ferr := daemon.OpenCLISettings(daemon.CLISettingsOptions{}); ferr == nil {
+		if settings, lerr := f.Load(); lerr == nil && settings.Checkpoints.CheckpointEnabled() {
+			opts.MaxCount = settings.Checkpoints.MaxCount
+			opts.RetentionDays = settings.Checkpoints.RetentionDays
+		}
+	}
+	eng, err := daemon.NewCheckpointEngine(opts)
 	if err != nil {
 		store.Close()
 		return nil, nil, err

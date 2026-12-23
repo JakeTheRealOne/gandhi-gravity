@@ -616,6 +616,53 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `reviewcmd`.
 
+### A7.1 + A7.2 — Shared Slash Runtime & Agent Turn Events (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/daemon/store.go` — `Store.UpdateConversationContextCeiling(conversationID, ceiling)` (validates 0–10M, bumps timestamps, returns updated Conversation).
+* `packages/cli/internal/slashcmd/slash.go` — `Parse` (aliases: code-review, sec-review, usage, keys, undo/checkpoint, quit, new), `Dispatch` with `Env{Cwd, Stdin/Stdout/Stderr, Store, Registry, ConversationID}`. Headless core commands: `/help`, `/model [id|router]`, `/context [size|k|m]`, `/compact`, `/resume`, `/cost`, `/vault`, `/rename` (locks title), `/rewind [id] [--code-only|--chat-only|--json]`, `/permissions` (read-only rule listing across admin/global/project/shared), `/diff [--stat]` (git, unborn-HEAD fallback), `/blame`, `/review`, `/security-review`, `/exit`, `/clear`; unknown commands exit 2; `/plan` is intercepted by the agent layer.
+* `packages/cli/internal/agentcmd/agent.go` — leading `/` prompt dispatch before the agent turn when `--disable-slash-commands` is not set; `/plan <task>` forces read-only `plan` mode and strips the command; `--disable-slash-commands` passes `/...` literally.
+* `packages/daemon/events.go` + `agent.go` — `AgentOptions.OnEvent AgentEventFunc`, `TurnEvent` types (`turn_started`, `model_call`, `tool_call`, `tool_result`, `checkpoint`, `compacted`, `spend_warning`, `paused`, `turn_finished`), `RunTurn` wrapper emits started/finished (including error string) around `runTurn`; mid-turn events emit at checkpoints, model call completion (usage/cost), tool call/result, compaction, warnings, and spends pauses. Nil callback is a no-op.
+* Tests: `slashcmd/slash_test.go` (parse aliases, help/exit/clear, model, context set/show/clear/invalid, rename lock, resume/cost delegation, permissions listing, diff + stat + bad flag, rewind list/JSON, unknown command); `agentcmd` `TestHeadlessSlashCommandsAndPlan` (`/help`, unknown slash, `/model`, literal with `--disable-slash-commands`, `/plan` plan-mode tool block, empty `/plan` error); `daemon/events_test.go` (plain turn ordering/fields, tool+checkpoint sequence, spend warning and pre-turn pause events + finished error).
+
+**Design decisions & shortcuts:**
+* Headless slash commands write directly to stdout/stderr and reuse existing `gg` command packages; TUI (A7.3) will reuse the same registry with interactive pickers.
+* `/plan` is read-only plan mode only; Implementation Plan artifact + `Proceed` gate remains PRD-CAP-008 UI work.
+* `/rewind` headless supports list + restore code/chat; interactive 5-mode picker and summarize flags remain TUI/follow-up.
+* `/cost cap`/`reset-cap` and `/permissions` editing not wired yet.
+* Events are synchronous and must not block; output strings in `tool_result` are already tool-capped.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `slashcmd`, `agentcmd`.
+
+### A7.3–A7.5 (partial) — Bubble Tea TUI, `gg acp`, cleanup (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/cli/go.mod` — added `github.com/charmbracelet/bubbletea v1.2.4` (approved TUI dependency in A7 plan).
+* `packages/cli/internal/tui/tui.go` — Bubble Tea `Model` + `Control` bridge:
+  * chat view with turn output, receipt, tool/model/checkpoint/spend event lines, trajectory toggle (`Ctrl+O`), history (`Up`/`Down`), draft editing, `Ctrl+D` exit, `Ctrl+C` cancel running turn, `Esc` clear, `Shift+Tab` mode cycle (`default→accept-edits→auto→plan`, updates `ToolExecutor.SetPlanOnly`), `Alt+[`/`Alt+]` Agent View overlay (list, Enter switch, Esc back).
+  * interactive approval prompts (`y`/`n`/`A` always for session), compaction Ask choices (`1` Compact Now, `2` + `FROM-TO` partial range, `3` Continue), `/exit`, `/clear`/`/new`, `/model <id>`, `/resume <id>`, `/plan <task>` (temporary plan mode), other `/` commands delegated to `slashcmd` with captured output; resumed conversations show last 12 transcript entries.
+  * `Run(opts)` starts `tea.NewProgram` (optional alt-screen option); tests drive `Model.Update` directly (no PTY).
+* `packages/cli/internal/agentcmd/agent.go` — `-i`/`--prompt-interactive` launches TUI with initial prompt; interactive approver matrix (permission preset + dynamic mode + UI fallback), `Control.CompactionAsker`, `Control.OnEvent`, `tui.Run` wiring; `-p`/`-i` mutual exclusion; TUI callback `SetMode` toggles `ToolExecutor.SetPlanOnly`.
+* `packages/daemon/tools.go` — atomic `planOnly` + `SetPlanOnly` for runtime mode cycling.
+* `packages/cli/internal/acpcmd/acp.go` — `gg acp` JSON-RPC 2.0 newline-delimited stdio server: `initialize`, `session/new` (cwd must match workspace, Auto/model), `session/load`, `session/fork` (ParentConversationID), `session/prompt` (text/blocks; returns stopReason, usage, costUsd, attribution, model), `session/cancel`, server→client `session/request_permission` (allow_once/allow_always/reject) routed over response IDs, `session/update` notifications (`tool_call`, `tool_call_update`, `agent_message_chunk`) from A7.2 events; stdout protocol-only; per-session Agent with OnEvent; tests use pipe client + fake provider.
+* `packages/cli/cmd/gg/main.go` — `acp` dispatch + `gg help <subcommand>` forwarding (built binary checked for `help review` and `acp --help`).
+* A7.5 partial:
+  * `daemon/review.go` + `reviewcmd`: `ReviewOptions.Store` records review/security-review token usage + cost in ledger (empty conversation).
+  * `checkpointscmd`: `list`/`diff`/`restore`/`gc` open engine with `settings.checkpoints` `maxCount`/`retentionDays` (and skip? enabled=false still opens; note).
+  * `agentcmd`: `--input-format json` reads `{"prompt","model","conversationId"}` from stdin (flags win; rejected with `-i`); `stream-json` input still rejected.
+* Tests: `tui/tui_test.go` (typing/turn/history/ctrl keys, slash commands/plan restore, approvals/compaction/agent view/events), `acpcmd/acp_test.go` (full protocol flow incl. permission round trip, fork/load/unknown/error, EOF shutdown), `slashcmd` + `agentcmd` updates, `daemon` events/review ledger tests.
+
+**Design decisions & shortcuts:**
+* TUI is line-oriented Bubble Tea chat (not full-screen transcript/split panes); alt-screen flag exists in `tui.Options` but `settings.altScreenMode`/CLI toggle is not wired yet; no markdown rendering/colors (plain lines) yet.
+* Agent View is an in-TUI overlay only; `gg agentview` command, `--needs-you`, and search are pending.
+* ACP protocolVersion=1, newline-delimited JSON-RPC; no token streaming (one final `agent_message_chunk`), MCP server pass-through deferred; session permission requests are synchronous; `session/cancel` cancels active turn and returns `/stopReason: cancelled`.
+* `ReviewOptions.Store` ledger entry has empty conversation id (global usage); review reports/CLI still don't record `ReviewReport` usage fields.
+* `checkpoints.enabled=false` still lets `checkpointscmd` open engine (only engine options wired; disable skip in `gg -p`).
+
+**Verification:** `gofmt` clean, `go vet` clean, full `go test` passes, race tests pass for `daemon`, `tui`, `acpcmd`, `slashcmd`, `agentcmd`. Built `gg` and verified `gg help review` + `gg acp --help`; no live NeuralWatt TUI/ACP session (tests use fake providers).
+
+**Remaining A7 (tracked in STATUS):** 5-mode rewind picker + summarize flags, full-screen pickers (`/resume`, `/model`, `/permissions` editor), `keybindings.json`, alt-screen setting wiring, standalone `gg agentview`, `--server` attach, sandbox 403 marker, `gg local pull`/`serve` + VRAM badges, `--input-format stream-json`, reserved settings-key enforcement, checkpoint summarize ledger usage, A7.6 full CLI MVP gate.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)
@@ -660,8 +707,9 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 13. ~~**A3:** settings + flags parity~~ — done (`e043bc2`, `ab97962`); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
 14. ~~**A4:** daemon/security gaps~~ — partial committed (`10a0ba2`, `367fd44`, `b9bc442`); remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders.
 15. ~~**A5:** Agent Blame provenance backend~~ — complete (`33b41f5`, `1c42abd`); remaining non-backend `/blame` slash (A7), UI popover + auto notes on commit.
-16. ~~**A6:** `/review` & `/security-review` backend~~ — done (`8fb3434`, `6962b39`): engine, finding schema, uncommitted/path/`--branch`/`--stack`, permission-gated `--fix`, CLI text/JSON, security scope footer. Remaining — PR target, slash/UI rendering, review cost ledger → then A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
-17. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
-18. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
+16. ~~**A6:** `/review` & `/security-review` backend~~ — done (`8fb3434`, `6962b39`): engine, finding schema, uncommitted/path/`--branch`/`--stack`, permission-gated `--fix`, CLI text/JSON, security scope footer. Remaining — PR target, slash/UI rendering, review cost ledger.
+17. **A7 (in progress, working tree):** A7.1 slash runtime, A7.2 events, A7.3 Bubble Tea TUI core, A7.4 `gg acp`, A7.5 partial (review ledger, checkpoints settings, JSON input, help forwarding). Remaining — full TUI pickers/alt-screen/keybindings, standalone `agentview`, `--server` attach, sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, stream-json input, reserved keys, checkpoint summarize ledger, A7.6 gate.
+18. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
+19. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 
 Full slice details, dependencies, and gate definitions live in `STATUS.md` §5.1–§5.5.

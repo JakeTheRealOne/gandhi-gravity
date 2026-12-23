@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/acpcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/agentcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/blamecmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/checkpointscmd"
@@ -60,6 +61,13 @@ func main() {
 		os.Exit(blamecmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "local":
 		os.Exit(localcmd.Run(args[1:], os.Stdout, os.Stderr))
+	case args[0] == "acp":
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gg: resolve working directory: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(acpcmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "cost" || args[0] == "usage":
 		os.Exit(costcmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "models":
@@ -67,6 +75,9 @@ func main() {
 	case args[0] == "server":
 		os.Exit(servercmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "help" || args[0] == "-h" || args[0] == "--help":
+		if args[0] == "help" && len(args) > 1 {
+			os.Exit(helpSubcommand(args[1:][0]))
+		}
 		printUsage(os.Stdout)
 		os.Exit(0)
 	case strings.HasPrefix(args[0], "-"):
@@ -98,7 +109,51 @@ Usage:
   gg blame <file> [--lines L1-L2] [--json]
   gg review | gg security-review [path] [--branch <base>] [--model <id>] [--json]
   gg local <status | discover> [--json]
-  gg help
+  gg acp                              Run Agent Client Protocol stdio server
+  gg help [subcommand]
 
 Run "gg <subcommand> help" for command details.`)
+}
+
+func helpSubcommand(sub string) int {
+	switch sub {
+	case "vault":
+		return vaultcmd.Run([]string{"help"}, os.Stdin, os.Stdout, os.Stderr)
+	case "trust":
+		wd, _ := os.Getwd()
+		return trustcmd.Run([]string{"help"}, wd, os.Stdin, os.Stdout, os.Stderr)
+	case "models":
+		return modelscmd.Run([]string{"help"}, os.Stdin, os.Stdout, os.Stderr)
+	case "cost", "usage":
+		return costcmd.Run([]string{"-h"}, os.Stdin, os.Stdout, os.Stderr)
+	case "conversations":
+		return conversationscmd.Run([]string{"help"}, os.Stdin, os.Stdout, os.Stderr)
+	case "checkpoints":
+		wd, _ := os.Getwd()
+		return checkpointscmd.Run([]string{"help"}, wd, os.Stdin, os.Stdout, os.Stderr)
+	case "server":
+		return servercmd.Run([]string{"help"}, os.Stdin, os.Stdout, os.Stderr)
+	case "local":
+		return localcmd.Run([]string{"help"}, os.Stdout, os.Stderr)
+	case "blame":
+		return blamecmd.Run([]string{"--help"}, getwd(), os.Stdin, os.Stdout, os.Stderr)
+	case "review":
+		return reviewcmd.Run([]string{"--help"}, "review", getwd(), os.Stdin, os.Stdout, os.Stderr)
+	case "security-review":
+		return reviewcmd.Run([]string{"--help"}, "security-review", getwd(), os.Stdin, os.Stdout, os.Stderr)
+	case "acp":
+		return acpcmd.Run([]string{"--help"}, getwd(), os.Stdin, os.Stdout, os.Stderr)
+	default:
+		fmt.Fprintf(os.Stderr, "gg: unknown subcommand %q\n", sub)
+		printUsage(os.Stderr)
+		return 2
+	}
+}
+
+func getwd() string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	return wd
 }

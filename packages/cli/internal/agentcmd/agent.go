@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/slashcmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/tui"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
 	"golang.org/x/term"
@@ -25,11 +27,12 @@ import (
 const usageText = `Usage: gg -p <prompt> [flags]
 
   -p, --print, --prompt <text>    Run a single prompt non-interactively (headless).
+  -i, --prompt-interactive <text> Run the prompt in the interactive TUI and keep it open.
   --model <id>                    Model profile ID from models.json, or "auto" (default).
   -c, --continue                  Resume the most recent conversation in the local store.
   --conversation <id>             Continue an existing conversation by ID.
   --output-format <fmt>           text (default), json, or stream-json (NDJSON events after the turn).
-  --input-format <fmt>            text (default).
+  --input-format <fmt>            text (default) or json ({"prompt":...,"model"?,"conversationId"?} on stdin).
   --print-timeout <duration>      Timeout for the whole turn (e.g. 30s, 2m; 0 = none).
   --offline                       Block non-local providers (local runtimes only).
   --sandbox                       Confine run_command via Seatbelt / bubblewrap / AppContainer.
@@ -49,7 +52,7 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --no-server                     Force the embedded standalone process (default; accepted).
   --server                        Attach to gg server (not implemented yet).
   --json-schema <schema>          Require the model reply to be JSON matching this schema.
-  --disable-slash-commands        Pass leading "/" prompts literally (slash commands are not implemented yet).
+  --disable-slash-commands        Pass leading "/" prompts literally (disable the slash command runtime).
   --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
   -h, --help                      Show this help.
 
@@ -62,7 +65,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
 
 	var prompt, model, conversation, outputFormat, inputFormat, shell, autoCompact, maxSpend string
-	var modeFlag, effort, settingsOverride, projectID, jsonSchema, agentName, logFile string
+	var modeFlag, effort, settingsOverride, projectID, jsonSchema, agentName, logFile, interactivePrompt string
 	var addDirs stringList
 	var timeout time.Duration
 	var contextSize int64
@@ -71,6 +74,8 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.StringVar(&prompt, "p", "", "")
 	fs.StringVar(&prompt, "print", "", "")
 	fs.StringVar(&prompt, "prompt", "", "")
+	fs.StringVar(&interactivePrompt, "i", "", "")
+	fs.StringVar(&interactivePrompt, "prompt-interactive", "", "")
 	fs.StringVar(&model, "model", "", "")
 	fs.BoolVar(&continueConv, "c", false, "")
 	fs.BoolVar(&continueConv, "continue", false, "")
@@ -112,7 +117,51 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintf(stderr, "gg: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
-	if strings.TrimSpace(prompt) == "" {
+	interactiveMode := setFlags["i"] || setFlags["prompt-interactive"]
+	switch inputFormat {
+	case "text":
+	case "json":
+		if interactiveMode {
+			fmt.Fprintln(stderr, "gg: --input-format json cannot be combined with -i")
+			return 2
+		}
+		var in struct {
+			Prompt         string `json:"prompt"`
+			Model          string `json:"model"`
+			ConversationID string `json:"conversationId"`
+		}
+		dec := json.NewDecoder(stdin)
+		if err := dec.Decode(&in); err != nil {
+			fmt.Fprintf(stderr, "gg: invalid --input-format json: %v\n", err)
+			return 2
+		}
+		if strings.TrimSpace(prompt) == "" {
+			prompt = in.Prompt
+		}
+		if !setFlags["model"] && strings.TrimSpace(model) == "" {
+			model = in.Model
+		}
+		if !setFlags["conversation"] && strings.TrimSpace(in.ConversationID) != "" && !setFlags["c"] && !setFlags["continue"] && strings.TrimSpace(conversation) == "" {
+			conversation = in.ConversationID
+		}
+	case "stream-json":
+		fmt.Fprintln(stderr, "gg: --input-format stream-json is not implemented yet")
+		return 2
+	default:
+		fmt.Fprintf(stderr, "gg: invalid --input-format %q (want text or json)\n", inputFormat)
+		return 2
+	}
+	if interactiveMode {
+		if strings.TrimSpace(prompt) != "" {
+			fmt.Fprintln(stderr, "gg: -p and -i/--prompt-interactive are mutually exclusive")
+			return 2
+		}
+		if strings.TrimSpace(interactivePrompt) == "" {
+			fmt.Fprintln(stderr, "gg: -i requires a prompt")
+			return 2
+		}
+		prompt = interactivePrompt
+	} else if strings.TrimSpace(prompt) == "" {
 		fmt.Fprintln(stderr, "gg: -p requires a prompt")
 		fmt.Fprint(stderr, usageText)
 		return 2
@@ -121,14 +170,6 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	case "text", "json", "stream-json":
 	default:
 		fmt.Fprintf(stderr, "gg: invalid --output-format %q (want text or json)\n", outputFormat)
-		return 2
-	}
-	if inputFormat != "text" {
-		if inputFormat == "stream-json" || inputFormat == "json" {
-			fmt.Fprintln(stderr, "gg: --input-format other than text is not implemented yet")
-			return 2
-		}
-		fmt.Fprintf(stderr, "gg: invalid --input-format %q (want text)\n", inputFormat)
 		return 2
 	}
 	if timeout < 0 {
@@ -180,8 +221,6 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			return 2
 		}
 	}
-	// shortcut: slash commands are not implemented yet, so leading "/" prompts are always passed literally.
-	_ = disableSlash
 	if strings.TrimSpace(cwd) == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -222,6 +261,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	}
 	if setFlags["mode"] && modeFlag != "" {
 		mode = strings.ToLower(strings.TrimSpace(modeFlag))
+	}
+	var control *tui.Control
+	if interactiveMode {
+		control = tui.NewControl(mode)
 	}
 	compaction, code := resolveCompactionConfig(settings, contextSize, contextSizeSet, autoCompact, stderr)
 	if code != 0 {
@@ -280,6 +323,26 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	if err := v.Unlock(nil); err != nil {
 		return fail(stderr, err)
 	}
+	if !disableSlash {
+		if cmdName, cmdArgs, ok := slashcmd.Parse(prompt); ok {
+			if cmdName == "plan" {
+				if len(cmdArgs) == 0 {
+					fmt.Fprintln(stderr, "gg: /plan requires a task description")
+					return 2
+				}
+				prompt = strings.Join(cmdArgs, " ")
+				mode = "plan"
+			} else {
+				code, handled := slashcmd.Dispatch(context.Background(), slashcmd.Env{
+					Cwd: cwd, Stdin: stdin, Stdout: stdout, Stderr: stderr,
+					Store: store, Registry: registry, ConversationID: conversation,
+				}, prompt)
+				if handled {
+					return code
+				}
+			}
+		}
+	}
 	trust, err := daemon.OpenWorkspaceTrust(daemon.WorkspaceTrustOptions{})
 	if err != nil {
 		return fail(stderr, err)
@@ -325,7 +388,34 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	// Request-review with default mode keeps a nil approver so Ask fails closed
 	// with the standard "approval required" denial (headless has no UI).
 	var approver daemon.PermissionApprover
-	if skipPermissions || permissionPreset != "request-review" || mode != "default" {
+	if interactiveMode {
+		approver = func(ctx context.Context, req daemon.PermissionRequest, d daemon.Decision) (bool, error) {
+			if permissionPreset == "strict" {
+				return false, nil
+			}
+			if skipPermissions || permissionPreset == "always-proceed" {
+				return true, nil
+			}
+			curMode := control.Mode()
+			if curMode == "plan" && d.Action == "read_file" {
+				return true, nil
+			}
+			if permissionPreset == "proceed-in-sandbox" && sandbox != nil {
+				return true, nil
+			}
+			switch curMode {
+			case "accept-edits":
+				if d.Action == "write_file" {
+					return true, nil
+				}
+			case "auto":
+				if sandbox != nil {
+					return true, nil
+				}
+			}
+			return control.Approver(ctx, req, d)
+		}
+	} else if skipPermissions || permissionPreset != "request-review" || mode != "default" {
 		approver = func(_ context.Context, _ daemon.PermissionRequest, d daemon.Decision) (bool, error) {
 			if permissionPreset == "strict" {
 				return false, nil
@@ -384,7 +474,9 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 	}
 	var asker daemon.CompactionAsker
-	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+	if interactiveMode {
+		asker = control.CompactionAsker
+	} else if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 		asker = func(_ context.Context, info daemon.CompactionAskInfo) (daemon.CompactionDecision, error) {
 			return promptCompactionChoice(stdin, stderr, info)
 		}
@@ -397,6 +489,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		promptParts = append(promptParts, "Return a single JSON value that validates against this JSON Schema. Do not wrap it in Markdown fences:\n"+string(compactJSON(schema)))
 	}
 	systemPrompt := strings.Join(promptParts, "\n\n")
+	var onEvent daemon.AgentEventFunc
+	if interactiveMode {
+		onEvent = control.OnEvent
+	}
 	agent, err := daemon.NewAgent(daemon.AgentOptions{
 		Store:               store,
 		Models:              registry,
@@ -408,11 +504,30 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		CompactionAsker:     asker,
 		LocalMaxConcurrency: settings.LocalMaxConcurrency,
 		SystemPrompt:        systemPrompt,
+		OnEvent:             onEvent,
 	})
 	if err != nil {
 		return fail(stderr, err)
 	}
 
+	if interactiveMode {
+		setMode := func(next string) {
+			tools.SetPlanOnly(next == "plan")
+			control.SetMode(next)
+		}
+		err := tui.Run(tui.Options{
+			Cwd: cwd, Store: store, Registry: registry,
+			RunTurn: func(ctx context.Context, in daemon.TurnInput) (daemon.TurnResult, error) {
+				return agent.RunTurn(ctx, in)
+			},
+			Control: control, Model: model, Mode: mode, ConversationID: conversation,
+			InitialPrompt: prompt, SetMode: setMode,
+		})
+		if err != nil {
+			return fail(stderr, err)
+		}
+		return 0
+	}
 	ctx := context.Background()
 	if timeout > 0 {
 		var cancel context.CancelFunc

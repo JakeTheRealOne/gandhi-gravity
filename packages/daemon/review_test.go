@@ -250,3 +250,19 @@ func TestBuildAndApplyReviewFixEdits(t *testing.T) {
 		t.Fatalf("fixed content = %q", got)
 	}
 }
+
+func TestReviewRecordsLedgerUsage(t *testing.T) {
+	repo, _ := setupReviewRepo(t)
+	store := openTestStore(t, filepath.Join(t.TempDir(), "data"), newClock())
+	defer store.Close()
+	finding := map[string]any{"id": "REV-1", "severity": "low", "category": "logic", "file": "app.go", "startLine": 1, "endLine": 1, "title": "t", "explanation": "e"}
+	fake := &fakeChat{responses: []vault.ChatResponse{{Text: reviewJSON(t, "review", "ok", []map[string]any{finding}), Provider: "openai", Usage: vault.Usage{InputTokens: 1000, OutputTokens: 500}}}}
+	reg := reviewRegistry(t)
+	if _, err := RunReview(context.Background(), ReviewOptions{Chat: fake, Registry: reg, ModelID: "openai/review-model", Store: store}, ReviewTarget{Mode: ReviewModeReview, Workspace: repo}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := store.ListLedgerEntries("")
+	if err != nil || len(entries) != 1 || entries[0].InputTokens != 1000 || entries[0].OutputTokens != 500 || entries[0].Model != "openai/review-model" || entries[0].CostUSD != 0.002 {
+		t.Fatalf("ledger = %+v err=%v", entries, err)
+	}
+}

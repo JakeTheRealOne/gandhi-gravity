@@ -59,7 +59,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | :--- | :--- | :--- | :--- |
 | PRD-MOD-001 | Editable model registry & full parameter control | Done | `models.json` schema + strict validation, catalog sync preserving edits, `gg models list/add/edit/sync/router`. Per-conversation composer overrides and the Settings "Models & Parameters" UI (FSD §5.1) pending. |
 | PRD-MOD-002 | 100% locally runnable inference & hardware governor | On it | Local provider adapters (`ollama`, `lmstudio`, `vllm`, `litert-lm` store/probe), `--offline` blocking, process-wide `LocalGPUGovernor` (default 1), `settings.localMaxConcurrency` and `GG_LOCAL_MAX_CONCURRENCY` wired in `gg -p`; `gg local status|discover` probes Ollama/LM Studio/vLLM/llama-server. Missing: **`llama.cpp`/`llama-server`** runtime support, LiteRT specifics, RAM/VRAM detection badges (*Fits in VRAM* / *Partial Offload* / *Too Large*), `gg local pull`/`serve`, UI Local Runtimes manager. |
-| PRD-MOD-003 | User-controlled context size & compaction policy | Done | Ceiling precedence, `auto`/`ask`/`off` modes (50–95%), dedicated `compactionModel`, pinned `AGENTS.md`/`GANDHI.md` never evicted, `--context-size`, `--auto-compact`, env vars, settings.json read, `gg conversations compact`. `Ask Before Compacting` now offers **Compact Now / Summarize Partial Range / Continue Without Compacting** via `CompactionAsker` (interactive on a `gg -p` TTY; non-TTY still pauses with `ErrCompactionPause`); summary usage is recorded in the cost ledger and `state.summary` is updated. Remaining: `/compact` slash (slash runtime A7), UI slider/popover, partial range picker UI. |
+| PRD-MOD-003 | User-controlled context size & compaction policy | Done | Ceiling precedence, `auto`/`ask`/`off` modes (50–95%), dedicated `compactionModel`, pinned `AGENTS.md`/`GANDHI.md` never evicted, `--context-size`, `--auto-compact`, env vars, settings.json read, `gg conversations compact`. `Ask Before Compacting` now offers **Compact Now / Summarize Partial Range / Continue Without Compacting** via `CompactionAsker` (interactive on a `gg -p` TTY; non-TTY still pauses with `ErrCompactionPause`); summary usage is recorded in the cost ledger and `state.summary` is updated. Remaining: UI slider/popover and partial range picker UI (headless `/compact` slash works). |
 | PRD-MOD-004 | `Auto` smart model router | Done | 4-slot mapping (`fast`, `coding`, `reasoning`, `localPrivate`), deterministic classifier using FSD §7.5 inputs (prompt signals, slash command, estimated token length, tool history, diff presence, stack traces), offline→local selection, `Auto -> <model>` attribution; `openrouter/auto` delegation is supported by mapping a slot to an `openrouter/auto` profile. Remaining: UI model picker at top (UI section). |
 | PRD-MOD-005 | Cross-provider `Orchestrator` pairing | To do | `--model orchestrator` currently returns `ErrUnsupportedModelRef`; planner/executor pairing + escalation not built. |
 | PRD-MOD-006 | Pluggable multimodal adapters (voice/image/web search) | To do | Not started. |
@@ -78,8 +78,8 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | PRD-CAP-008 | Structured artifacts, plan gates & inline feedback | On it | `brain/<id>/` directory lifecycle only. Missing: artifact CRUD, plan gates, comments, image region annotations. |
 | PRD-CAP-009 | Generative UI (`/generative_ui`) | To do | Not started. |
 | PRD-CAP-010 | Multi-VCS review pane & AI commit workflow | To do | Not started. |
-| PRD-CAP-011 | `/review` & `/security-review` pipelines | On it | `packages/proto/schemas/review_findings.schema.json`, `daemon.RunReview`/`GatherReviewDiff`/`ParseReviewReport`/`ValidateReviewReport` (finding schema + bounds, mode match, security scope footer), headless `gg review` / `gg security-review [path] [--branch <base>] [--model <id>] [--json]` (default uncommitted + path + branch scopes). `--stack` sequential `base..HEAD` commit review (unique IDs, prior summaries context), `--fix` permission-gated edit_file application of `suggestedReplacement` (respects toolPermission/agentMode/plan). Remaining: `<PR#>` target, `/review` & `/security-review` slash commands (A7), line-anchored gutter cards + in-thread report card (CMP-10/11 UI), review usage/cost ledger recording. |
-| PRD-CAP-012 | Agent Blame causal provenance | On it | `data/blame/provenance.sqlite` store, `write_file`/`edit_file`/approved `run_command` shell-patch hunk capture with normalized line hashes + prompt excerpt (≤280) / reasoning digest (≤500), shifted-line matching, `agentBlame.enabled` gating, and `gg blame <file> [--lines L1-L2] [--json]`. `refs/notes/gandhi-blame` sync/read (`gg blame --sync-notes <commit>` when `agentBlame.gitNotes=true`; `gg blame` merges notes) and `git blame --porcelain -w -C` orig-line tie-break integrated. Remaining: automatic notes write during Review-pane commit (A6/UI), `/blame` slash (A7), `MNU-27` UI gutter/popover. |
+| PRD-CAP-011 | `/review` & `/security-review` pipelines | On it | `packages/proto/schemas/review_findings.schema.json`, `daemon.RunReview`/`GatherReviewDiff`/`ParseReviewReport`/`ValidateReviewReport` (finding schema + bounds, mode match, security scope footer), headless `gg review` / `gg security-review [path] [--branch <base>] [--model <id>] [--json]` (default uncommitted + path + branch scopes). `--stack` sequential `base..HEAD` commit review (unique IDs, prior summaries context), `--fix` permission-gated edit_file application of `suggestedReplacement` (respects toolPermission/agentMode/plan); slash bridge live in headless `gg -p` (`/review`, `/security-review`). Remaining: `<PR#>` target, interactive slash/TUI rendering, line-anchored gutter cards + in-thread report card (CMP-10/11 UI), review usage/cost ledger recording. |
+| PRD-CAP-012 | Agent Blame causal provenance | On it | `data/blame/provenance.sqlite` store, `write_file`/`edit_file`/approved `run_command` shell-patch hunk capture with normalized line hashes + prompt excerpt (≤280) / reasoning digest (≤500), shifted-line matching, `agentBlame.enabled` gating, and `gg blame <file> [--lines L1-L2] [--json]`. `refs/notes/gandhi-blame` sync/read (`gg blame --sync-notes <commit>` when `agentBlame.gitNotes=true`; `gg blame` merges notes) and `git blame --porcelain -w -C` orig-line tie-break integrated. Slash `/blame` works headless. Remaining: automatic notes write during Review-pane commit (A6/UI), interactive `/blame` TUI, `MNU-27` UI gutter/popover. |
 | PRD-CAP-013 | Jupyter notebook preview & output-stripped diffs | To do | Not started. |
 | PRD-CAP-014 | Standalone IDE modalities | To do | Not started. |
 | PRD-CAP-015 | Built-in browser & sandboxed browser subagent | To do | Not started. |
@@ -87,7 +87,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | PRD-CAP-017 | Unlocked multi-agent orchestration | To do | `/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`, `/grill-me`, `/learn` not started. Agent turn loop is single-agent. |
 | PRD-CAP-018 | Timers & local background automations | To do | Not started. |
 | PRD-CAP-019 | Outbound multi-device remote control | To do | Local `gg server` loopback daemon exists; no Ed25519/X25519 E2EE bridge, pairing, relay transport, or web client. |
-| PRD-CAP-020 | Connect over SSH, WSL & headless/ACP | On it | Headless `gg -p` with JSON output, tools, offline, sandbox, `--print-timeout`, `-c` resume. Missing: `--json-schema`, `gg acp`, SSH provisioning, WSL mode. |
+| PRD-CAP-020 | Connect over SSH, WSL & headless/ACP | On it | Headless `gg -p` with JSON/`--json-schema`/stream-json output, JSON input, tools, offline, sandbox, `-c` resume; `gg acp` stdio server (initialize, session/new|load|fork|prompt|cancel, permission requests, PAYG usage/cost metadata, Auto mode); `-i` interactive Bubble Tea TUI. Missing: SSH provisioning, WSL mode, ACP streaming/MCP servers. |
 | PRD-CAP-021 | Open customization ecosystem & importers | On it | Pinned global `~/.gandhi-gravity/config/AGENTS.md` / `GANDHI.md` rules loaded per turn. Missing: workspace `.agents/`, skills, plugins, hooks, MCP, themes, marketplaces, importers. |
 
 ### 2.4 LIFE / SEC / GOV / NFR
@@ -129,15 +129,15 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 | Subcommand | Status | Notes |
 | :--- | :--- | :--- |
-| `gg acp` | To do | ACP stdio server not started. |
+| `gg acp` | Done | JSON-RPC 2.0 stdio: `initialize`, `session/new`, `session/load`, `session/fork`, `session/prompt`, `session/cancel`, `session/request_permission`, `session/update` notifications (tool calls/chunks), usage+cost metadata; tests with fake provider. MCP servers + token-level stream updates deferred. |
 | `gg agents` (`agent`) | To do | Not started. |
-| `gg agentview` | To do | Not started. |
+| `gg agentview` | On it | In-TUI Agent View overlay (`Alt+[`/`Alt+]`, list conversations, Enter switch) exists; standalone `gg agentview [--needs-you] [search]` command pending. |
 | `gg blame` | Done | `gg blame <file> [--lines L1-L2] [--json]` queries provenance + `refs/notes/gandhi-blame`, maps shifted/duplicate hunks via normalized hashes + `git blame --porcelain -w -C` orig-line tie-break; extra `--sync-notes <commit>` writes notes when `agentBlame.gitNotes=true`. |
 | `gg changelog` | To do | Not started. |
 | `gg checkpoints` | Done | `list`, `diff <id>`, `restore <id> [--code-only\|--chat-only]`, `gc`, `--json`. |
 | `gg cost` (`usage`) | Done | `--session/--today/--month/--json`; alias `usage` wired; prints INPUT/OUTPUT/REASONING/CACHED/USD/entries per provider/model. |
 | `gg conversations` | Done | `list`, `clean` (archived-only, `--dry-run`), `compact <id> [--model]`. |
-| `gg help [subcommand]` | On it | Top-level `gg help` works; `gg help <subcommand>` does not forward to subcommand help. |
+| `gg help [subcommand]` | Done | Top-level `gg help` and `gg help <subcommand>` forward to subcommand help (tested via built binary). |
 | `gg install` | To do | Not started. |
 | `gg local` | On it | `status` (hardware OS/arch/CPU, concurrency, probed runtimes) and `discover` (reachable Ollama/LM Studio/vLLM/llama-server endpoints, `--json`) implemented; `pull <model>` and `serve` still exit 2 not implemented. |
 | `gg mcp` | To do | Not started. |
@@ -169,13 +169,13 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `--add-dir` | Done | Repeatable existing-directory mounts added to the permission/tool workspace boundary (relative file rules match inside roots; `run_command` cwd allowed in roots). `shortcut:` OS sandbox does not bind extra roots yet. |
 | `-c`, `--continue` | Done | Resumes most recent conversation; mutually exclusive with `--conversation`. |
 | `--conversation` | Done | Continue by ID. |
-| `-i`, `--prompt-interactive` | To do | No TUI yet. |
+| `-i`, `--prompt-interactive` | Done | Launches the interactive Bubble Tea TUI with the initial prompt (mutually exclusive with `-p`); `--mode`/`--model`/`-c`/`--conversation` apply. |
 | `-p`, `--print`, `--prompt` | Done | Headless single prompt. |
 | `--output-format` | Done | `text`, `json`, and `stream-json` (NDJSON `system/init` + `result` events emitted after the turn; `shortcut:` no token-level streaming). |
-| `--input-format` | On it | `text` only; `json`/`stream-json` still rejected (moved to A4). |
+| `--input-format` | On it | `text` and `json` (`{"prompt":...,"model"?,"conversationId"?}` on stdin) supported; `stream-json` still rejected. |
 | `--json-schema` | Done | Inline schema prompts for JSON-only reply and validates it (`type`, `enum`, `const`, `required`, `properties`, `additionalProperties:false`, `items`, numeric/length bounds; `shortcut:` common subset, no `$ref`/`oneOf`). Mismatch exits 1, bad schema exits 2. |
 | `--print-timeout` | Done | Whole-turn timeout. |
-| `--disable-slash-commands` | On it | Flag accepted; slash runtime not implemented so leading `/` is always literal. |
+| `--disable-slash-commands` | Done | Disables the rope slash dispatcher; leading `/` prompts passed literally to the model. |
 | `--sandbox` | Done | Seatbelt/bubblewrap/AppContainer route for `run_command` (live Windows test; Unix compile-checked). |
 | `--shell` | Done | `auto`, `pwsh`, `powershell`, `bash`, `zsh`, `sh`, `cmd`, `wsl`, or path. |
 | `--settings` | Done | Ephemeral inline JSON object or file path merged over disk `cli/settings.json` (never persisted); validation errors exit 2. |
@@ -206,36 +206,36 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 > The FSD §4 heading says "All 57 Commands" but its table expands to **58** distinct slash commands (rows group aliases/variants); every command is tracked below.
 >
-> No slash-command runtime exists yet: in `gg -p` a leading `/` prompt is always passed literally. Rows marked **On it** have underlying daemon/CLI primitives that the slash command would front, but the command itself is not wired.
+> Shared slash dispatcher (`packages/cli/internal/slashcmd`) is live for headless `gg -p` and the Bubble Tea TUI (`-i`): TUI intercepts `/exit`, `/clear`, `/model <id>`, `/resume <id>`, `/plan <task>` and delegates the rest. Full-screen pickers and remaining catalog entries are still pending.
 
 | Slash command | Status | Notes |
 | :--- | :--- | :--- |
 | `/add-dir` | To do | |
 | `/agents` | To do | |
 | `/automation` | To do | |
-| `/blame` | On it | Provenance store/capture/notes + `gg blame` complete; slash runtime absent (A7). |
+| `/blame` | Done | Forwards to `gg blame` (headless); TUI gutter/popover pending UI. |
 | `/boost` | To do | |
 | `/browser` | To do | |
 | `/btw` | To do | |
 | `/changelog` | To do | |
-| `/clear` (`/new`) | To do | |
+| `/clear` (`/new`) | On it | Headless dispatch accepted; TUI screen clear pending A7.3. |
 | `/compact` | On it | Compaction engine, `gg conversations compact`, and Ask choices (`CompactionAsker` / TTY prompt) exist; slash runtime absent. |
 | `/config` (`/settings`) | To do | Settings file is read-only today. |
-| `/context` | On it | Ceiling config + `--context-size` exist; slash/UI absent. |
+| `/context` | Done | Headless `/context [size]` shows/sets conversation ceiling (`k`/`m` suffixes) via store; TUI popover pending. |
 | `/copy` | To do | |
-| `/cost` (`/usage`) | On it | Ledger + `gg cost` exist; spend caps enforced via `spendCaps` / `--max-spend`; slash `/cost cap <$>` / `reset-cap` and UI pending. |
+| `/cost` (`/usage`) | On it | Headless `/cost` forwards to `gg cost --json/...`; `/cost cap <$>` / `reset-cap` and UI popover pending. |
 | `/customizations` | To do | |
 | `/detach` | To do | |
-| `/diff` | To do | |
+| `/diff` | Done | Headless `/diff [--stat]` prints working-tree diff (git); TUI inspector pending. |
 | `/effort` | To do | |
-| `/exit` (`/quit`) | To do | |
+| `/exit` (`/quit`) | On it | Headless dispatch exits 0; TUI loop exit pending A7.3. |
 | `/feedback` | To do | |
 | `/fork` (`/branch`) | To do | |
 | `/generative_ui` | To do | |
 | `/goal` | To do | |
 | `/grill-me` | To do | |
 | `/guide` | To do | |
-| `/help` | On it | CLI help text exists; slash runtime absent. |
+| `/help` | Done | Headless `/help` prints slash command help; TUI overlay pending. |
 | `/hooks` | To do | |
 | `/keybindings` | To do | |
 | `/learn` | To do | |
@@ -244,20 +244,20 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/mcp-app-development` | To do | |
 | `/migrate-agent-settings` | To do | |
 | `/migrate-workflows` | To do | |
-| `/model` | On it | Registry + `--model`/Auto exist; slash picker absent. |
+| `/model` | On it | Headless `/model` lists models/router and validates an id; interactive picker and single-turn override pending. |
 | `/open` | To do | |
-| `/permissions` | On it | Permission engine + rule files exist; slash manager absent. |
-| `/plan` | To do | |
+| `/permissions` | On it | Headless `/permissions` lists rule files/rules across scopes (read-only); interactive rule editor pending. |
+| `/plan` | On it | Headless `/plan <task>` runs a read-only plan-mode turn; Implementation Plan artifact + Proceed gate UI pending (PRD-CAP-008). |
 | `/plugin` (`/plugins`) | To do | |
 | `/projects` | To do | |
 | `/remote-control` | To do | |
-| `/rename` | On it | Title lock implemented in store; slash absent. |
-| `/resume` (`/switch`, `/conversation`) | On it | `gg -c` resumes latest; interactive picker absent. |
-| `/review` (`/code-review`) | On it | Engine + finding schema + `gg review` CLI exist with `--branch`, `--stack`, `--fix`, path targets; slash runtime absent (A7); PR# target and UI pending. |
-| `/rewind` (`/undo`, `/checkpoint`) | On it | 5-mode engine + `gg checkpoints` exist; slash picker absent. |
+| `/rename` | Done | Headless `/rename <title>` renames current/latest conversation and locks title. |
+| `/resume` (`/switch`, `/conversation`) | On it | Headless `/resume` lists conversations; interactive picker (Ctrl+F/F2/F4) pending A7.3. |
+| `/review` (`/code-review`) | On it | Slash bridge forwards to review engine headless (`--branch`, `--stack`, `--fix`, path, `--json`); PR# target and TUI/UI cards pending. |
+| `/rewind` (`/undo`, `/checkpoint`) | On it | Headless `/rewind [id]` lists checkpoints or restores code/chat via `gg checkpoints`; interactive 5-mode picker + summarize flags pending. |
 | `/run-workflow` | To do | |
 | `/schedule` | To do | |
-| `/security-review` (`/sec-review`) | On it | Engine + finding schema + `gg security-review` CLI exist with scope footer, `--branch`/`--stack`/`--fix`; slash runtime absent (A7); PR# target and UI pending. |
+| `/security-review` (`/sec-review`) | On it | Slash bridge forwards to security-review engine headless with scope footer, `--branch`/`--stack`/`--fix`; PR# target and TUI/UI cards pending. |
 | `/skills` | To do | |
 | `/statusline` | To do | |
 | `/tasks` | To do | |
@@ -266,7 +266,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/theme` | To do | |
 | `/thinking` | To do | |
 | `/title` | To do | |
-| `/vault` (`/keys`) | On it | Vault lib + `gg vault` CLI exist; slash TUI absent. |
+| `/vault` (`/keys`) | On it | Headless `/vault <args>` forwards to `gg vault` (e.g. list); TUI vault manager pending. |
 | `/voice` (`/record`) | To do | |
 
 ### 3.7 Settings Schemas (FSD §5)
@@ -305,7 +305,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | Area | Status |
 | :--- | :--- |
 | §6.1 Desktop & Remote Control Web Client shortcuts | To do |
-| §6.2 CLI TUI keybindings (`keybindings.json`) | To do |
+| §6.2 CLI TUI keybindings (`keybindings.json`) | On it | Core TUI keys implemented (Enter, Backspace, Up/Down history, Ctrl+D exit, Ctrl+C cancel, Esc clear, Shift+Tab mode cycle, Ctrl+O trajectory, Alt+[ Agent View, approval y/n/A, rewind/compaction keys); `keybindings.json` loading pending. |
 
 ### 3.9 Agent Subsystems (FSD §7)
 
@@ -465,7 +465,8 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 
 **A1** (`2888477`), **A2** (`ef09f97`), **A3** (`e043bc2`, `ab97962`), **A4** (`10a0ba2`, `367fd44`, `b9bc442`) and **A5** committed (`33b41f5`, `1c42abd`) and **A6 (backend complete, committed):** review/security-review engine + finding schema + `gg review` / `gg security-review` headless commands done. **Next / still skipped**:
 * A6 backend done (committed `8fb3434`, `6962b39`) incl. `--fix` and `--stack`; remaining: PR# target, slash `/review` & `/security-review` (A7), UI report cards/gutter annotations, review cost ledger; A5 non-backend `/blame` slash + `MNU-27` + review-pane auto notes.
-* **Next slice: A7 TUI + slash runtime + `gg acp`** (unlocks `/review`, `/security-review`, `/blame`, `/compact`, `/rewind`, etc.).
+* **A7 (in progress, working tree):** A7.1 slash runtime, A7.2 agent events, A7.3 Bubble Tea TUI (inline; chat/tool trajectory, approvals y/n/A, compaction ask choices, 5-mode? rewind list/restore, mode cycle, history, Agent View overlay, `/` commands), A7.4 `gg acp` stdio server, and A7.5 partial (review usage in ledger, `gg checkpoints` honors `checkpoints` settings, `--input-format json`, `gg help <subcommand>`) done.
+* **A7 remaining / skipped:** interactive 5-mode rewind picker + summarize flags, full-screen slash pickers (`/resume` Ctrl+F/F2/F4, `/model`, `/permissions` editor), `keybindings.json`, alt-screen toggle wiring (`altScreenMode`), standalone `gg agentview [--needs-you] [search]`, `--server` attach, sandbox 403 marker, `gg local pull`/`serve` + RAM/VRAM badges, `--input-format stream-json`, reserved settings-key enforcement, checkpoint summarize ledger usage, A7.6 full CLI MVP gate (headless live run passed; TUI/ACP verified by tests only).
 * A4 cleanup still open (items below).
 * `gg server` attachment (`--server` flag); sandbox 403 marker blocking local-API calls from inside the terminal sandbox.
 * Requires non-Windows hosts/real environments: live macOS Seatbelt + Linux bubblewrap verification, real OS keyring integration test (fake only today).
@@ -484,7 +485,7 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 | **A4** | Daemon/security gaps (working tree): done — `DeleteConversation` orphan checkpoint cleanup, `gg local status|discover`, `GG_LOCAL_MAX_CONCURRENCY`, child-env injection (`GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID`). Remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve` + VRAM badges, Unix sandbox live verification (macOS/Linux hosts), real OS keyring test, Restricted Mode gating for remaining loaders | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings — in progress |
 | **A5** | Agent Blame provenance backend + `gg blame` (backend complete, working tree): provenance store, write/edit/shell-patch capture, gating, shifted-line + git blame tie-break, Git Notes sync/read, `gg blame` CLI. Remaining non-backend: `/blame` slash (A7), UI popover + automatic notes on commit | PRD-CAP-012, FSD §3.1 `gg blame`, §7.3 | A4 (store/transcript) — backend done |
 | **A6** | `/review` & `/security-review` (backend complete): finding schema, engine/validation, uncommitted/path/`--branch`/`--stack` scopes, permission-gated `--fix`, headless text+JSON, security scope footer. Remaining: PR target, slash/UI rendering, review cost ledger | PRD-CAP-011, FSD §7.4 | Agent runtime — backend done |
-| **A7** | Go TUI (inline + alt-screen), slash-command dispatcher, core slash commands (`/help`, `/model`, `/context`, `/compact`, `/cost`, `/vault`, `/resume`, `/rewind`, `/rename`, `/clear`, `/exit`, `/permissions`, `/diff`, `/plan`), `gg acp` stdio server, `gg help <subcommand>` forwarding | PRD-CAP-020, FSD §3.1/§4/§6.2, §1.1 | A1–A6 |
+| **A7** | Go TUI (Bubble Tea, inline), slash runtime, `gg acp` stdio server, `gg help <subcommand>` forwarding. **Working tree done:** A7.1 slash runtime, A7.2 turn events, A7.3 TUI core, A7.4 ACP, A7.5 partial (review ledger, checkpoints settings, JSON input). **Remaining:** A7.5 server attach/403 marker/local pull-pull badges/reserved keys/stream-json input, full pickers/keybindings/alt-screen, A7.6 gate | PRD-CAP-020, FSD §3.1/§4/§6.2, §1.1 | A1–A6 — in progress |
 
 **CLI MVP test gate (after A7, ~7 slices from now):** a user installs/builds `gg`, unlocks the vault, adds a key or local runtime, runs one headless CI prompt and one interactive TUI session exercising Auto routing, tools + approval, sandbox, context/spend controls, 5-mode rewind, `/review`, `/security-review`, Agent Blame, and `gg acp`. Beyond this point the CLI is "MVP testable"; slices A1–A3 are each independently user-testable as they land (spend caps at A1 is the first new user-facing CLI capability).
 

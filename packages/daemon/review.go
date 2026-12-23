@@ -86,6 +86,7 @@ type ReviewOptions struct {
 	Registry        *ModelRegistry
 	ModelID         string
 	MaxOutputTokens int
+	Store           *Store // optional: record review token usage/cost in the ledger
 }
 
 var reviewSystemPrompt = "You are a rigorous code reviewer. Inspect the git diff for correctness bugs, logic errors, edge cases, architecture drift, and missing tests. " +
@@ -345,7 +346,7 @@ func RunReview(ctx context.Context, opts ReviewOptions, target ReviewTarget) (Re
 		system = securityReviewSystemPrompt
 	}
 	if !target.Stack {
-		return runReviewDiff(ctx, opts.Chat, profile, maxOut, system, target.Mode, diff, "")
+		return runReviewDiff(ctx, opts.Chat, opts.Store, profile, maxOut, system, target.Mode, diff, "")
 	}
 	var reports []ReviewReport
 	var priorSummaries []string
@@ -354,7 +355,7 @@ func RunReview(ctx context.Context, opts ReviewOptions, target ReviewTarget) (Re
 		if len(priorSummaries) > 0 {
 			note += " Earlier commits: " + strings.Join(priorSummaries, " | ")
 		}
-		rep, err := runReviewDiff(ctx, opts.Chat, profile, maxOut, system, target.Mode, c.Diff, note)
+		rep, err := runReviewDiff(ctx, opts.Chat, opts.Store, profile, maxOut, system, target.Mode, c.Diff, note)
 		if err != nil {
 			return ReviewReport{}, fmt.Errorf("stack commit %s: %w", c.Short, err)
 		}
@@ -420,7 +421,7 @@ func resolveReviewModel(opts ReviewOptions) (ModelProfile, int, error) {
 	return profile, maxOut, nil
 }
 
-func runReviewDiff(ctx context.Context, chat ChatClient, profile ModelProfile, maxOut int, system, mode, diff, contextNote string) (ReviewReport, error) {
+func runReviewDiff(ctx context.Context, chat ChatClient, store *Store, profile ModelProfile, maxOut int, system, mode, diff, contextNote string) (ReviewReport, error) {
 	user := "Review this git diff:\n\n" + diff
 	if contextNote != "" {
 		user = contextNote + "\n\n" + user
@@ -439,6 +440,18 @@ func runReviewDiff(ctx context.Context, chat ChatClient, profile ModelProfile, m
 	resp, err := chat.Chat(ctx, profile.VaultKeyID, req)
 	if err != nil {
 		return ReviewReport{}, err
+	}
+	if store != nil {
+		provider := resp.Provider
+		if provider == "" {
+			provider = profile.ProviderAdapter
+		}
+		if _, err := store.RecordUsage(RecordUsageInput{
+			Provider: provider, Model: profile.ID, Usage: resp.Usage,
+			Pricing: profile.PricingPer1MTokensUSD, ReportedCostUSD: resp.ReportedCostUSD,
+		}); err != nil {
+			return ReviewReport{}, err
+		}
 	}
 	report, err := ParseReviewReport(resp.Text)
 	if err != nil {
