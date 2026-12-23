@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
@@ -41,13 +42,14 @@ type KeyInspector interface {
 }
 
 type AgentOptions struct {
-	Store         *Store
-	Models        *ModelRegistry
-	Chat          ChatClient
-	Tools         *ToolExecutor
-	Checkpoints   *CheckpointEngine
-	MaxIterations int
-	SystemPrompt  string
+	Store               *Store
+	Models              *ModelRegistry
+	Chat                ChatClient
+	Tools               *ToolExecutor
+	Checkpoints         *CheckpointEngine
+	MaxIterations       int
+	SystemPrompt        string
+	LocalMaxConcurrency int // local GPU concurrency limit; 0 = 1, values > 32 are clamped to 32
 }
 
 // Agent runs single-turn prompt execution: model calls, tool-call round trips
@@ -60,6 +62,7 @@ type Agent struct {
 	checkpoints   *CheckpointEngine
 	maxIterations int
 	systemPrompt  string
+	localGPU      *LocalGPUGovernor
 }
 
 func NewAgent(opts AgentOptions) (*Agent, error) {
@@ -77,6 +80,18 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 	if len(sys) > agentMaxSystemPrompt || !utf8.ValidString(sys) {
 		return nil, fmt.Errorf("%w: invalid system prompt", ErrInvalidInput)
 	}
+	localMax := opts.LocalMaxConcurrency
+	if localMax < 0 {
+		return nil, fmt.Errorf("%w: local max concurrency must be 0-%d", ErrInvalidInput, agentMaxLocalConcurrencyCap)
+	}
+	// 0 uses the process-wide default governor so separate agents share the limit.
+	governor := defaultLocalGPUGovernor
+	if localMax > 0 {
+		if localMax > agentMaxLocalConcurrencyCap {
+			localMax = agentMaxLocalConcurrencyCap
+		}
+		governor = NewLocalGPUGovernor(localMax)
+	}
 	return &Agent{
 		store:         opts.Store,
 		models:        opts.Models,
@@ -85,6 +100,7 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 		checkpoints:   opts.Checkpoints,
 		maxIterations: maxIter,
 		systemPrompt:  opts.SystemPrompt,
+		localGPU:      governor,
 	}, nil
 }
 
@@ -141,7 +157,7 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			requested = "auto"
 		}
 	}
-	profile, auto, err := a.resolveModel(requested)
+	profile, auto, err := a.resolveModel(requested, in.Prompt, in.Offline)
 	if err != nil {
 		return TurnResult{}, err
 	}
@@ -234,7 +250,17 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	preToolCheckpointDone := false
 	for iter := 0; iter < a.maxIterations; iter++ {
 		req := buildAgentChatRequest(profile, messages, toolDefs)
-		resp, err := a.chat.Chat(ctx, profile.VaultKeyID, req)
+		var resp vault.ChatResponse
+		var err error
+		if isLocalProvider(profile.ProviderAdapter) {
+			if err := a.localGPU.Acquire(ctx); err != nil {
+				return res, err
+			}
+			resp, err = a.chat.Chat(ctx, profile.VaultKeyID, req)
+			a.localGPU.Release()
+		} else {
+			resp, err = a.chat.Chat(ctx, profile.VaultKeyID, req)
+		}
 		if err != nil {
 			return res, err
 		}
@@ -324,9 +350,11 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 }
 
 // resolveModel returns the profile for an explicit profile ID or the Auto
-// router selection. Auto order: fallbackOrder slots, then fast, coding,
-// reasoning, localPrivate.
-func (a *Agent) resolveModel(requested string) (ModelProfile, bool, error) {
+// router selection. Auto routing classifies the turn (see classifyPromptSlot)
+// and uses the matching slot; offline prefers local slots. When no slot is
+// chosen or the chosen slot is empty, it preserves the legacy order:
+// fallbackOrder slots, then fast, coding, reasoning, localPrivate.
+func (a *Agent) resolveModel(requested, prompt string, offline bool) (ModelProfile, bool, error) {
 	if requested == "orchestrator" {
 		return ModelProfile{}, false, fmt.Errorf("%w: %q", ErrUnsupportedModelRef, requested)
 	}
@@ -344,7 +372,7 @@ func (a *Agent) resolveModel(requested string) (ModelProfile, bool, error) {
 	if err != nil {
 		return ModelProfile{}, false, err
 	}
-	p, err := selectAutoProfile(cfg)
+	p, err := selectAutoProfile(cfg, prompt, offline)
 	if err != nil {
 		return ModelProfile{}, false, err
 	}
@@ -354,10 +382,51 @@ func (a *Agent) resolveModel(requested string) (ModelProfile, bool, error) {
 	return p, true, nil
 }
 
-func selectAutoProfile(cfg ModelsConfig) (ModelProfile, error) {
+// selectAutoProfile picks the Auto router model. Routing heuristic:
+//  1. offline: localPrivate slot if it names a local provider, else the first
+//     configured slot whose model is local; if none, legacy fallback (so the
+//     caller's offline check still reports ErrOfflineBlocked).
+//  2. reasoning: debugging/architecture/algorithm/audit/"why" prompts -> reasoning.
+//  3. coding: code fences/backticks, file paths/extensions, identifiers, or
+//     fix/implement/refactor/test/compile/build/function/bug/patch/diff -> coding.
+//  4. fast: <= 80 runes or <= 12 words with no coding/reasoning signal, or
+//     greeting/translate/format/title prompts -> fast.
+//  5. otherwise (or when the chosen slot is empty): fallbackOrder then
+//     fast, coding, reasoning, localPrivate.
+func selectAutoProfile(cfg ModelsConfig, prompt string, offline bool) (ModelProfile, error) {
 	if !cfg.AutoRouter.Enabled {
 		return ModelProfile{}, fmt.Errorf("%w: auto routing is disabled; select a model", ErrInvalidInput)
 	}
+	order := autoSlotOrder(cfg)
+	if offline {
+		if p, ok := autoSlotProfile(cfg, "localPrivate"); ok && isLocalProvider(p.ProviderAdapter) {
+			return p, nil
+		}
+		for _, slot := range order {
+			if p, ok := autoSlotProfile(cfg, slot); ok && isLocalProvider(p.ProviderAdapter) {
+				return p, nil
+			}
+		}
+		return selectAutoFallback(cfg, order)
+	}
+	switch classifyPromptSlot(prompt) {
+	case "reasoning":
+		if p, ok := autoSlotProfile(cfg, "reasoning"); ok {
+			return p, nil
+		}
+	case "coding":
+		if p, ok := autoSlotProfile(cfg, "coding"); ok {
+			return p, nil
+		}
+	case "fast":
+		if p, ok := autoSlotProfile(cfg, "fast"); ok {
+			return p, nil
+		}
+	}
+	return selectAutoFallback(cfg, order)
+}
+
+func autoSlotOrder(cfg ModelsConfig) []string {
 	order := make([]string, 0, 8)
 	seen := map[string]bool{}
 	for _, slot := range cfg.AutoRouter.FallbackOrder {
@@ -372,18 +441,128 @@ func selectAutoProfile(cfg ModelsConfig) (ModelProfile, error) {
 			order = append(order, slot)
 		}
 	}
-	for _, slot := range order {
-		id := strings.TrimSpace(cfg.AutoRouter.Slots[slot])
-		if id == "" {
-			continue
+	return order
+}
+
+func autoSlotProfile(cfg ModelsConfig, slot string) (ModelProfile, bool) {
+	id := strings.TrimSpace(cfg.AutoRouter.Slots[slot])
+	if id == "" {
+		return ModelProfile{}, false
+	}
+	for _, p := range cfg.Models {
+		if p.ID == id {
+			return p, true
 		}
-		for _, p := range cfg.Models {
-			if p.ID == id {
-				return p, nil
-			}
+	}
+	return ModelProfile{}, false
+}
+
+func selectAutoFallback(cfg ModelsConfig, order []string) (ModelProfile, error) {
+	for _, slot := range order {
+		if p, ok := autoSlotProfile(cfg, slot); ok {
+			return p, nil
 		}
 	}
 	return ModelProfile{}, fmt.Errorf("%w: auto routing has no configured model slots", ErrInvalidInput)
+}
+
+var (
+	autoReasoningWords = map[string]bool{
+		"why": true, "debug": true, "debugging": true, "traceback": true, "stacktrace": true,
+		"panic": true, "architecture": true, "architect": true, "design": true, "prove": true,
+		"proof": true, "algorithm": true, "concurrency": true, "deadlock": true, "race": true,
+		"audit": true, "analyze": true, "analysis": true,
+	}
+	autoReasoningPhrases = []string{
+		"stack trace", "root cause", "security audit", "security review", "race condition",
+	}
+	autoCodingWords = map[string]bool{
+		"fix": true, "implement": true, "refactor": true, "test": true, "compile": true,
+		"build": true, "function": true, "bug": true, "patch": true, "diff": true,
+		"code": true, "method": true, "class": true, "struct": true, "api": true,
+		"commit": true, "lint": true, "import": true, "package": true,
+	}
+	autoFastWords = map[string]bool{
+		"hello": true, "hi": true, "hey": true, "thanks": true, "translate": true,
+		"translation": true, "format": true, "title": true,
+	}
+	autoCodeExtensions = map[string]bool{
+		".go": true, ".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".py": true,
+		".rs": true, ".java": true, ".c": true, ".cpp": true, ".h": true, ".cs": true,
+		".rb": true, ".sh": true, ".json": true, ".yaml": true, ".yml": true, ".md": true,
+		".toml": true, ".sql": true, ".html": true, ".css": true,
+	}
+)
+
+// classifyPromptSlot returns "reasoning", "coding", "fast", or "" using a
+// deterministic keyword/length heuristic (no regex, no network, < 5ms).
+func classifyPromptSlot(prompt string) string {
+	lower := strings.ToLower(prompt)
+	words := strings.FieldsFunc(lower, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	rawFields := strings.Fields(lower)
+	if hasAnyWord(words, autoReasoningWords) || containsAny(lower, autoReasoningPhrases) {
+		return "reasoning"
+	}
+	if strings.Contains(lower, "`") || hasCodeToken(rawFields) || hasAnyWord(words, autoCodingWords) {
+		return "coding"
+	}
+	if utf8.RuneCountInString(prompt) <= 80 || len(words) <= 12 || hasAnyWord(words, autoFastWords) {
+		return "fast"
+	}
+	return ""
+}
+
+func hasAnyWord(words []string, set map[string]bool) bool {
+	for _, w := range words {
+		if set[w] {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAny(s string, phrases []string) bool {
+	for _, p := range phrases {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCodeToken(fields []string) bool {
+	for _, f := range fields {
+		f = strings.Trim(f, ".,;:!?)]}\"'")
+		if f == "" || strings.HasPrefix(f, "http://") || strings.HasPrefix(f, "https://") {
+			continue
+		}
+		if strings.Contains(f, "/") && hasLetter(f) {
+			return true
+		}
+		if i := strings.LastIndexByte(f, '.'); i > 0 && autoCodeExtensions[f[i:]] {
+			return true
+		}
+		if strings.Contains(f, "()") {
+			return true
+		}
+		if i := strings.IndexByte(f, '_'); i > 0 && i < len(f)-1 && isLetter(f[i-1]) && isLetter(f[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func isLocalProvider(adapter string) bool {

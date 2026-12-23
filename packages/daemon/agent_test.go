@@ -351,7 +351,8 @@ func TestAgentAutoRouterAndOffline(t *testing.T) {
 	}}
 	agent, _, _, _ := newTestAgent(t, AgentOptions{Chat: fake, Store: store, Models: reg})
 
-	res, err := agent.RunTurn(context.Background(), TurnInput{Prompt: "hi"})
+	// Neutral long prompt: no heuristic signal, so routing falls back to fallbackOrder.
+	res, err := agent.RunTurn(context.Background(), TurnInput{Prompt: "The morning light moved slowly across the valley floor while two friends walked home and talked about their day."})
 	if err != nil {
 		t.Fatalf("auto turn: %v", err)
 	}
