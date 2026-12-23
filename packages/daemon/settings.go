@@ -1,0 +1,227 @@
+package daemon
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// Compaction defaults and bounds (PRD-MOD-003, FSD §5.2).
+const (
+	DefaultCompactionMode         = "auto"
+	DefaultCompactionThresholdPct = 85
+	MinCompactionThresholdPct     = 50
+	MaxCompactionThresholdPct     = 95
+	DefaultMaxRuleBytes           = 64 << 10
+	MaxRuleBytesCap               = 16 << 20
+	maxContextCeiling             = 10_000_000
+)
+
+// CompactionConfig is the user's context size & compaction policy. Zero
+// values normalize to the documented defaults (auto at 85%, 64 KiB rules).
+type CompactionConfig struct {
+	ContextCeiling int64  `json:"contextCeiling"`
+	Mode           string `json:"compactionMode"`
+	ThresholdPct   int    `json:"compactionThresholdPct"`
+	Model          string `json:"compactionModel"`
+	MaxRuleBytes   int    `json:"maxRuleBytes"`
+}
+
+// DefaultCompactionConfig returns the documented defaults: auto compaction at
+// 85%, no explicit ceiling (use the model profile), no dedicated model, 64 KiB
+// pinned-rules budget.
+func DefaultCompactionConfig() CompactionConfig {
+	return CompactionConfig{
+		Mode:         DefaultCompactionMode,
+		ThresholdPct: DefaultCompactionThresholdPct,
+		MaxRuleBytes: DefaultMaxRuleBytes,
+	}
+}
+
+// Normalize fills zero values with defaults and validates ranges.
+func (c CompactionConfig) Normalize() (CompactionConfig, error) {
+	if c.Mode == "" {
+		c.Mode = DefaultCompactionMode
+	}
+	if c.ThresholdPct == 0 {
+		c.ThresholdPct = DefaultCompactionThresholdPct
+	}
+	if c.MaxRuleBytes == 0 {
+		c.MaxRuleBytes = DefaultMaxRuleBytes
+	}
+	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
+	c.Model = strings.TrimSpace(c.Model)
+	if err := validateCompactionConfig(c); err != nil {
+		return CompactionConfig{}, err
+	}
+	return c, nil
+}
+
+func validateCompactionConfig(c CompactionConfig) error {
+	switch c.Mode {
+	case "auto", "ask", "off":
+	default:
+		return fmt.Errorf("%w: compactionMode must be auto, ask, or off", ErrInvalidInput)
+	}
+	if c.ThresholdPct < MinCompactionThresholdPct || c.ThresholdPct > MaxCompactionThresholdPct {
+		return fmt.Errorf("%w: compactionThresholdPct must be %d-%d", ErrInvalidInput, MinCompactionThresholdPct, MaxCompactionThresholdPct)
+	}
+	if c.ContextCeiling < 0 || c.ContextCeiling > maxContextCeiling {
+		return fmt.Errorf("%w: contextCeiling must be 0-%d", ErrInvalidInput, maxContextCeiling)
+	}
+	if c.MaxRuleBytes < 1 || c.MaxRuleBytes > MaxRuleBytesCap {
+		return fmt.Errorf("%w: maxRuleBytes must be 1-%d", ErrInvalidInput, MaxRuleBytesCap)
+	}
+	if c.Model != "" {
+		if len(c.Model) > 200 || hasControlChars(c.Model) || strings.ContainsAny(c.Model, " \t\r\n") {
+			return fmt.Errorf("%w: invalid compactionModel", ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
+// ParseAutoCompact parses a CLI/env compaction policy value: "<50-95>%",
+// "ask", or "off".
+func ParseAutoCompact(raw string) (mode string, thresholdPct int, err error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "ask", "off":
+		return v, DefaultCompactionThresholdPct, nil
+	}
+	if strings.HasSuffix(v, "%") {
+		n, convErr := strconv.Atoi(strings.TrimSuffix(v, "%"))
+		if convErr == nil && n >= MinCompactionThresholdPct && n <= MaxCompactionThresholdPct {
+			return "auto", n, nil
+		}
+	}
+	return "", 0, fmt.Errorf("%w: auto-compact must be <50-95>%%, ask, or off", ErrInvalidInput)
+}
+
+// CLISettings holds the subset of ~/.gandhi-gravity/cli/settings.json owned by
+// the context/compaction policy. Other keys are ignored when reading so the
+// shared sparse settings file can hold unrelated CLI/trust fields.
+type CLISettings struct {
+	ContextCeiling         int64  `json:"contextCeiling,omitempty"`
+	CompactionMode         string `json:"compactionMode,omitempty"`
+	CompactionThresholdPct int    `json:"compactionThresholdPct,omitempty"`
+	CompactionModel        string `json:"compactionModel,omitempty"`
+	MaxRuleBytes           int    `json:"maxRuleBytes,omitempty"`
+}
+
+func (s CLISettings) Compaction() CompactionConfig {
+	return CompactionConfig{
+		ContextCeiling: s.ContextCeiling,
+		Mode:           s.CompactionMode,
+		ThresholdPct:   s.CompactionThresholdPct,
+		Model:          s.CompactionModel,
+		MaxRuleBytes:   s.MaxRuleBytes,
+	}
+}
+
+// CLISettingsFile reads (never writes) the CLI settings file.
+type CLISettingsFile struct {
+	path string
+}
+
+type CLISettingsOptions struct {
+	Path string // default ~/.gandhi-gravity/cli/settings.json
+}
+
+func OpenCLISettings(opts CLISettingsOptions) (*CLISettingsFile, error) {
+	path := strings.TrimSpace(opts.Path)
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("daemon: resolve home directory: %w", err)
+		}
+		path = filepath.Join(home, ".gandhi-gravity", "cli", "settings.json")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: resolve settings path: %w", err)
+	}
+	return &CLISettingsFile{path: abs}, nil
+}
+
+func (f *CLISettingsFile) Path() string { return f.path }
+
+// Load returns validated compaction settings. A missing file yields defaults;
+// malformed JSON or invalid values return an error.
+func (f *CLISettingsFile) Load() (CLISettings, error) {
+	s := CLISettings{
+		CompactionMode:         DefaultCompactionMode,
+		CompactionThresholdPct: DefaultCompactionThresholdPct,
+		MaxRuleBytes:           DefaultMaxRuleBytes,
+	}
+	raw, err := os.ReadFile(f.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s, nil
+		}
+		return CLISettings{}, fmt.Errorf("daemon: read settings: %w", err)
+	}
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return CLISettings{}, fmt.Errorf("%w: settings.json: %v", ErrCorrupt, err)
+	}
+	cfg, err := s.Compaction().Normalize()
+	if err != nil {
+		return CLISettings{}, err
+	}
+	s.ContextCeiling = cfg.ContextCeiling
+	s.CompactionMode = cfg.Mode
+	s.CompactionThresholdPct = cfg.ThresholdPct
+	s.CompactionModel = cfg.Model
+	s.MaxRuleBytes = cfg.MaxRuleBytes
+	return s, nil
+}
+
+// loadPinnedGlobalRules reads ~/.gandhi-gravity/config/AGENTS.md and
+// GANDHI.md, concatenated in that order and capped to maxBytes on a rune
+// boundary. truncate reports whether the budget was exceeded.
+func loadPinnedGlobalRules(dir string, maxBytes int) (string, error) {
+	if strings.TrimSpace(dir) == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("daemon: resolve home directory: %w", err)
+		}
+		dir = filepath.Join(home, ".gandhi-gravity", "config")
+	}
+	var parts []string
+	for _, name := range []string{"AGENTS.md", "GANDHI.md"} {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", fmt.Errorf("daemon: read global rules %s: %w", name, err)
+		}
+		if text := strings.TrimSpace(string(raw)); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	if len(parts) == 0 {
+		return "", nil
+	}
+	rules := strings.Join(parts, "\n\n")
+	return truncateRules(rules, maxBytes), nil
+}
+
+func truncateRules(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const marker = "\n[global rules truncated at maxRuleBytes]"
+	if maxBytes <= len(marker) {
+		return s[:maxBytes]
+	}
+	cut := maxBytes - len(marker)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + marker
+}

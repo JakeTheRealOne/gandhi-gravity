@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -50,19 +51,23 @@ type AgentOptions struct {
 	MaxIterations       int
 	SystemPrompt        string
 	LocalMaxConcurrency int // local GPU concurrency limit; 0 = 1, values > 32 are clamped to 32
+	Compaction          CompactionConfig
+	GlobalRulesDir      string // pinned AGENTS.md/GANDHI.md dir; default ~/.gandhi-gravity/config
 }
 
 // Agent runs single-turn prompt execution: model calls, tool-call round trips
 // through ToolExecutor, transcript/ledger recording, and pre-turn checkpoints.
 type Agent struct {
-	store         *Store
-	models        *ModelRegistry
-	chat          ChatClient
-	tools         *ToolExecutor
-	checkpoints   *CheckpointEngine
-	maxIterations int
-	systemPrompt  string
-	localGPU      *LocalGPUGovernor
+	store          *Store
+	models         *ModelRegistry
+	chat           ChatClient
+	tools          *ToolExecutor
+	checkpoints    *CheckpointEngine
+	maxIterations  int
+	systemPrompt   string
+	localGPU       *LocalGPUGovernor
+	compaction     CompactionConfig
+	globalRulesDir string
 }
 
 func NewAgent(opts AgentOptions) (*Agent, error) {
@@ -92,15 +97,21 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 		}
 		governor = NewLocalGPUGovernor(localMax)
 	}
+	compaction, err := opts.Compaction.Normalize()
+	if err != nil {
+		return nil, err
+	}
 	return &Agent{
-		store:         opts.Store,
-		models:        opts.Models,
-		chat:          opts.Chat,
-		tools:         opts.Tools,
-		checkpoints:   opts.Checkpoints,
-		maxIterations: maxIter,
-		systemPrompt:  opts.SystemPrompt,
-		localGPU:      governor,
+		store:          opts.Store,
+		models:         opts.Models,
+		chat:           opts.Chat,
+		tools:          opts.Tools,
+		checkpoints:    opts.Checkpoints,
+		maxIterations:  maxIter,
+		systemPrompt:   opts.SystemPrompt,
+		localGPU:       governor,
+		compaction:     compaction,
+		globalRulesDir: opts.GlobalRulesDir,
 	}, nil
 }
 
@@ -124,6 +135,7 @@ type TurnResult struct {
 	Usage          vault.Usage  `json:"usage"`
 	CostUSD        float64      `json:"costUsd"`
 	Iterations     int          `json:"iterations"`
+	Compacted      bool         `json:"compacted,omitempty"`
 	ToolResults    []ToolResult `json:"toolResults,omitempty"`
 	Checkpoints    []string     `json:"checkpointIds,omitempty"`
 }
@@ -207,6 +219,78 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	if err != nil {
 		return res, err
 	}
+	// Pinned global rules are re-read every turn and prepended fresh, so
+	// compaction of the stored transcript can never evict them (PRD-MOD-003).
+	pinnedRules, err := loadPinnedGlobalRules(a.globalRulesDir, a.compaction.MaxRuleBytes)
+	if err != nil {
+		return res, err
+	}
+	var toolDefs []vault.ToolDefinition
+	if a.tools != nil && profile.Capabilities.Tools {
+		for _, def := range BuiltinToolDefinitions() {
+			toolDefs = append(toolDefs, vault.ToolDefinition{
+				Name:        def.Name,
+				Description: def.Description,
+				Parameters:  def.Parameters,
+			})
+		}
+	}
+	baseMessages := make([]vault.ChatMessage, 0, len(history)+3)
+	if pinnedRules != "" {
+		baseMessages = append(baseMessages, vault.ChatMessage{Role: "system", Content: pinnedRules})
+	}
+	if a.systemPrompt != "" {
+		baseMessages = append(baseMessages, vault.ChatMessage{Role: "system", Content: a.systemPrompt})
+	}
+	baseMessages = append(baseMessages, historyMessages(history)...)
+	pending := make([]vault.ChatMessage, 0, len(baseMessages)+1)
+	pending = append(pending, baseMessages...)
+	pending = append(pending, vault.ChatMessage{Role: "user", Content: in.Prompt})
+
+	ceiling := effectiveContextCeiling(profile, conv, a.compaction)
+	if len(history) > 0 && thresholdReached(estimateRequestTokens(pending, toolDefs), ceiling, a.compaction.ThresholdPct) {
+		switch a.compaction.Mode {
+		case "off":
+		case "ask":
+			return res, ErrCompactionPause
+		case "auto":
+			modelsCfg, err := a.models.Load()
+			if err != nil {
+				return res, err
+			}
+			modelID, err := compactionModelID(a.compaction, modelsCfg)
+			if err != nil {
+				return res, fmt.Errorf("%w: %w", ErrCompactionFailed, err)
+			}
+			// shortcut: compaction summary token usage is not recorded in the cost ledger.
+			summarizer := &ChatSummarizer{Chat: a.chat, Registry: a.models, ModelID: modelID}
+			summary, err := summarizer.Summarize(ctx, history)
+			if err != nil {
+				return res, fmt.Errorf("%w: %w", ErrCompactionFailed, err)
+			}
+			entry := TranscriptEntry{
+				Index:        0,
+				Role:         "summary",
+				Text:         summary,
+				CreatedAt:    a.store.now().UTC().Format(time.RFC3339Nano),
+				SummaryRange: &SummaryRange{FromIndex: 0, ToIndex: len(history) - 1},
+			}
+			if err := a.store.ReplaceTranscript(convID, []TranscriptEntry{entry}); err != nil {
+				return res, err
+			}
+			history = []TranscriptEntry{entry}
+			res.Compacted = true
+			baseMessages = make([]vault.ChatMessage, 0, 3)
+			if pinnedRules != "" {
+				baseMessages = append(baseMessages, vault.ChatMessage{Role: "system", Content: pinnedRules})
+			}
+			if a.systemPrompt != "" {
+				baseMessages = append(baseMessages, vault.ChatMessage{Role: "system", Content: a.systemPrompt})
+			}
+			baseMessages = append(baseMessages, historyMessages(history)...)
+		}
+	}
+
 	turnIndex := 0
 	for _, e := range history {
 		if e.Role == "user" {
@@ -230,23 +314,9 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	}
 	transcriptLen := len(history) + 1
 
-	messages := make([]vault.ChatMessage, 0, len(history)+2)
-	if a.systemPrompt != "" {
-		messages = append(messages, vault.ChatMessage{Role: "system", Content: a.systemPrompt})
-	}
-	messages = append(messages, historyMessages(history)...)
+	messages := make([]vault.ChatMessage, 0, len(baseMessages)+1)
+	messages = append(messages, baseMessages...)
 	messages = append(messages, vault.ChatMessage{Role: "user", Content: in.Prompt})
-
-	var toolDefs []vault.ToolDefinition
-	if a.tools != nil && profile.Capabilities.Tools {
-		for _, def := range BuiltinToolDefinitions() {
-			toolDefs = append(toolDefs, vault.ToolDefinition{
-				Name:        def.Name,
-				Description: def.Description,
-				Parameters:  def.Parameters,
-			})
-		}
-	}
 	preToolCheckpointDone := false
 	for iter := 0; iter < a.maxIterations; iter++ {
 		req := buildAgentChatRequest(profile, messages, toolDefs)

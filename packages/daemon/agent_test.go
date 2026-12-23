@@ -62,6 +62,9 @@ func newTestAgent(t *testing.T, opts AgentOptions) (*Agent, *Store, *ModelRegist
 	if opts.Chat == nil {
 		opts.Chat = &fakeChat{responses: []vault.ChatResponse{{Text: "default", Provider: "openai"}}}
 	}
+	if opts.GlobalRulesDir == "" {
+		opts.GlobalRulesDir = t.TempDir()
+	}
 	agent, err := NewAgent(opts)
 	if err != nil {
 		t.Fatal(err)

@@ -426,3 +426,100 @@ func TestHeadlessContinueResumesMostRecent(t *testing.T) {
 		t.Fatalf("transcript entries=%d err=%v", len(entries), err)
 	}
 }
+
+func TestHeadlessCompactionFlagsAndModes(t *testing.T) {
+	env := setupHeadless(t)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-p", "hi", "--model", "openai/test-model", "--auto-compact", "20%"}, "invalid --auto-compact"},
+		{[]string{"-p", "hi", "--model", "openai/test-model", "--auto-compact", "always"}, "invalid --auto-compact"},
+		{[]string{"-p", "hi", "--model", "openai/test-model", "--context-size", "-1"}, "contextCeiling"},
+	} {
+		code, _, errOut := runHeadless(t, env.ws, tc.args...)
+		if code != 2 || !strings.Contains(errOut, tc.want) {
+			t.Errorf("%v: exit=%d stderr=%q (want %q)", tc.args, code, errOut, tc.want)
+		}
+	}
+
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := store.CreateConversation(daemon.CreateConversationInput{Title: "Long thread", Model: "openai/test-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("history text ", 200)
+	if _, err := store.AppendTranscript(conv.ID, "user", long); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendTranscript(conv.ID, "assistant", "reply "+long); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+
+	env.mu.Lock()
+	hitsBefore := env.hits
+	env.mu.Unlock()
+	// ask pauses cleanly before calling the provider.
+	code, out, errOut := runHeadless(t, env.ws, "-p", "next", "--conversation", conv.ID, "--model", "openai/test-model", "--context-size", "100", "--auto-compact", "ask")
+	if code != 1 || out != "" || !strings.Contains(errOut, "context threshold reached") {
+		t.Fatalf("ask exit=%d out=%q err=%q", code, out, errOut)
+	}
+	env.mu.Lock()
+	if env.hits != hitsBefore {
+		t.Fatalf("ask mode called provider: %d -> %d", hitsBefore, env.hits)
+	}
+	env.mu.Unlock()
+
+	// off continues without compacting.
+	code, out, errOut = runHeadless(t, env.ws, "-p", "next", "--conversation", conv.ID, "--model", "openai/test-model", "--context-size", "100", "--auto-compact", "off")
+	if code != 0 || !strings.Contains(out, "hello json") {
+		t.Fatalf("off exit=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// auto (env policy) compacts using the configured model, then answers.
+	settingsDir := filepath.Join(os.Getenv("HOME"), ".gandhi-gravity", "cli")
+	if err := os.MkdirAll(settingsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"), []byte(`{"compactionModel":"openai/test-model","trustedWorkspaces":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GG_AUTO_COMPACT", "85%")
+	t.Setenv("GG_CONTEXT_SIZE", "100")
+	code, out, errOut = runHeadless(t, env.ws, "-p", "final", "--conversation", conv.ID, "--model", "openai/test-model", "--output-format", "json")
+	if code != 0 {
+		t.Fatalf("auto exit=%d err=%q", code, errOut)
+	}
+	var res daemon.TurnResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("json: %v: %s", err, out)
+	}
+	if !res.Compacted || res.Text != "hello json" {
+		t.Fatalf("auto result = %+v", res)
+	}
+	store, err = daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	entries, err := store.ReadTranscript(conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 || entries[0].Role != "summary" || entries[0].SummaryRange == nil || entries[1].Text != "final" {
+		t.Fatalf("compacted transcript = %+v", entries)
+	}
+	if strings.Contains(out+errOut, testSecret) {
+		t.Fatal("secret leaked")
+	}
+	// Invalid env value is a usage error.
+	t.Setenv("GG_CONTEXT_SIZE", "abc")
+	code, _, errOut = runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model")
+	if code != 2 || !strings.Contains(errOut, "GG_CONTEXT_SIZE") {
+		t.Fatalf("bad env exit=%d stderr=%q", code, errOut)
+	}
+}

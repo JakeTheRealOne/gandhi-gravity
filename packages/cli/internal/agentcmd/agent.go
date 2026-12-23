@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,11 +29,13 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --offline                       Block non-local providers (local runtimes only).
   --sandbox                       Confine run_command via Seatbelt / bubblewrap / AppContainer.
   --shell <shell>                 run_command shell: auto, pwsh, powershell, bash, zsh, wsl, or a path.
+  --context-size <tokens>         Override the effective context ceiling (0 = use model profile).
+  --auto-compact <85%|ask|off>    Compaction policy (default from settings.json: auto at 85%).
   --disable-slash-commands        Pass leading "/" prompts literally (slash commands are not implemented yet).
   --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
   -h, --help                      Show this help.
 
-Environment: GG_VAULT_PASSPHRASE_FILE, GG_OFFLINE=1.
+Environment: GG_VAULT_PASSPHRASE_FILE, GG_OFFLINE=1, GG_CONTEXT_SIZE, GG_AUTO_COMPACT.
 `
 
 func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -41,8 +44,9 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
 
-	var prompt, model, conversation, outputFormat, inputFormat, shell string
+	var prompt, model, conversation, outputFormat, inputFormat, shell, autoCompact string
 	var timeout time.Duration
+	var contextSize int64
 	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv bool
 	fs.StringVar(&prompt, "p", "", "")
 	fs.StringVar(&prompt, "print", "", "")
@@ -57,6 +61,8 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.BoolVar(&offline, "offline", false, "")
 	fs.BoolVar(&sandboxEnabled, "sandbox", false, "")
 	fs.StringVar(&shell, "shell", "auto", "")
+	fs.Int64Var(&contextSize, "context-size", 0, "")
+	fs.StringVar(&autoCompact, "auto-compact", "", "")
 	fs.BoolVar(&disableSlash, "disable-slash-commands", false, "")
 	fs.BoolVar(&skipPermissions, "dangerously-skip-permissions", false, "")
 
@@ -66,6 +72,12 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 		return 2
 	}
+	contextSizeSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "context-size" {
+			contextSizeSet = true
+		}
+	})
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "gg: unexpected argument %q\n", fs.Arg(0))
 		return 2
@@ -115,6 +127,10 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			return 1
 		}
 		cwd = wd
+	}
+	compaction, code := resolveCompactionConfig(contextSize, contextSizeSet, autoCompact, stderr)
+	if code != 0 {
+		return code
 	}
 
 	store, err := daemon.OpenStore(daemon.StoreOptions{})
@@ -197,6 +213,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		Chat:        v,
 		Tools:       tools,
 		Checkpoints: checkpoints,
+		Compaction:  compaction,
 	})
 	if err != nil {
 		return fail(stderr, err)
@@ -245,6 +262,55 @@ type jsonOutput struct {
 	daemon.TurnResult
 	RestrictedMode bool   `json:"restrictedMode,omitempty"`
 	Sandbox        string `json:"sandbox,omitempty"`
+}
+
+// resolveCompactionConfig merges settings.json, GG_CONTEXT_SIZE/GG_AUTO_COMPACT
+// env vars, and CLI flags (flags win), then validates the policy.
+func resolveCompactionConfig(contextSize int64, contextSizeSet bool, autoCompact string, stderr io.Writer) (daemon.CompactionConfig, int) {
+	f, err := daemon.OpenCLISettings(daemon.CLISettingsOptions{})
+	if err != nil {
+		fmt.Fprintf(stderr, "gg: %v\n", err)
+		return daemon.CompactionConfig{}, 1
+	}
+	s, err := f.Load()
+	if err != nil {
+		fmt.Fprintf(stderr, "gg: %v\n", err)
+		return daemon.CompactionConfig{}, 1
+	}
+	cfg := s.Compaction()
+	if raw := strings.TrimSpace(os.Getenv("GG_CONTEXT_SIZE")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			fmt.Fprintf(stderr, "gg: invalid GG_CONTEXT_SIZE %q: must be an integer\n", raw)
+			return daemon.CompactionConfig{}, 2
+		}
+		cfg.ContextCeiling = n
+	}
+	if raw := strings.TrimSpace(os.Getenv("GG_AUTO_COMPACT")); raw != "" {
+		mode, pct, err := daemon.ParseAutoCompact(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "gg: invalid GG_AUTO_COMPACT %q: %v\n", raw, err)
+			return daemon.CompactionConfig{}, 2
+		}
+		cfg.Mode, cfg.ThresholdPct = mode, pct
+	}
+	if contextSizeSet {
+		cfg.ContextCeiling = contextSize
+	}
+	if strings.TrimSpace(autoCompact) != "" {
+		mode, pct, err := daemon.ParseAutoCompact(autoCompact)
+		if err != nil {
+			fmt.Fprintf(stderr, "gg: invalid --auto-compact %q: %v\n", autoCompact, err)
+			return daemon.CompactionConfig{}, 2
+		}
+		cfg.Mode, cfg.ThresholdPct = mode, pct
+	}
+	cfg, err = cfg.Normalize()
+	if err != nil {
+		fmt.Fprintf(stderr, "gg: %v\n", err)
+		return daemon.CompactionConfig{}, 2
+	}
+	return cfg, 0
 }
 
 func fail(stderr io.Writer, err error) int {

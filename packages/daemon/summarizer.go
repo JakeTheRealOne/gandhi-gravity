@@ -23,10 +23,31 @@ func (m *ModelSummarizer) Summarize(ctx context.Context, entries []TranscriptEnt
 	if m == nil || m.Vault == nil || m.Registry == nil {
 		return "", fmt.Errorf("%w: summarizer vault/registry not configured", ErrInvalidInput)
 	}
+	return summarizeViaChat(ctx, m.Vault, m.Registry, m.ModelID, m.MaxOutputTokens, entries)
+}
+
+// ChatSummarizer is like ModelSummarizer but works with any ChatClient
+// (including the one held by Agent) so auto-compaction and CLI compaction
+// share one request mapping.
+type ChatSummarizer struct {
+	Chat            ChatClient
+	Registry        *ModelRegistry
+	ModelID         string
+	MaxOutputTokens int
+}
+
+func (m *ChatSummarizer) Summarize(ctx context.Context, entries []TranscriptEntry) (string, error) {
+	if m == nil || m.Chat == nil || m.Registry == nil {
+		return "", fmt.Errorf("%w: summarizer chat/registry not configured", ErrInvalidInput)
+	}
+	return summarizeViaChat(ctx, m.Chat, m.Registry, m.ModelID, m.MaxOutputTokens, entries)
+}
+
+func summarizeViaChat(ctx context.Context, chat ChatClient, registry *ModelRegistry, modelID string, maxOutOverride int, entries []TranscriptEntry) (string, error) {
 	if len(entries) == 0 {
 		return "", fmt.Errorf("%w: nothing to summarize", ErrInvalidInput)
 	}
-	profile, err := m.Registry.Get(m.ModelID)
+	profile, err := registry.Get(modelID)
 	if err != nil {
 		return "", err
 	}
@@ -37,7 +58,7 @@ func (m *ModelSummarizer) Summarize(ctx context.Context, entries []TranscriptEnt
 	for _, e := range entries {
 		fmt.Fprintf(&transcript, "[%d] %s: %s\n", e.Index, e.Role, e.Text)
 	}
-	maxOut := m.MaxOutputTokens
+	maxOut := maxOutOverride
 	if maxOut <= 0 {
 		if profile.MaxOutputTokens > 0 && profile.MaxOutputTokens <= 2_000_000 {
 			maxOut = int(profile.MaxOutputTokens)
@@ -65,7 +86,7 @@ func (m *ModelSummarizer) Summarize(ctx context.Context, entries []TranscriptEnt
 			req.ThinkingBudgetTokens = profile.Thinking.BudgetTokens
 		}
 	}
-	resp, err := m.Vault.Chat(ctx, profile.VaultKeyID, req)
+	resp, err := chat.Chat(ctx, profile.VaultKeyID, req)
 	if err != nil {
 		return "", err
 	}
