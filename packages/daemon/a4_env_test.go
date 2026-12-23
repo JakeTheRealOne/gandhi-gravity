@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
@@ -73,5 +74,39 @@ func TestRunCommandInjectsPerTurnAndServerEnv(t *testing.T) {
 	want := res.ConversationID + "|" + proj.ID + "|127.0.0.1:9999"
 	if !strings.Contains(last, want) {
 		t.Fatalf("tool result missing injected env %q: %s", want, last[:min(len(last), 400)])
+	}
+}
+
+func TestSandboxedRunCommandReceivesInjectedEnv(t *testing.T) {
+	ws := t.TempDir()
+	sb, err := NewSandbox(SandboxOptions{Workspace: ws, HomeDir: t.TempDir()})
+	if errors.Is(err, ErrSandboxUnavailable) {
+		t.Skipf("sandbox unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+	eng, _ := newTestPermissionEngine(t, ws)
+	approveAll := func(context.Context, PermissionRequest, Decision) (bool, error) { return true, nil }
+	shellName, command := "sh", `echo $GG_LS_ADDRESS`
+	if runtime.GOOS == "windows" {
+		shellName, command = "cmd", `echo %GG_LS_ADDRESS%`
+	}
+	ex, err := NewToolExecutor(ToolExecutorOptions{
+		Workspace: ws, Permissions: eng, Shell: shellName, Sandbox: sb, Approver: approveAll,
+		ChildEnv: map[string]string{"GG_LS_ADDRESS": "127.0.0.1:7777"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithToolEnv(context.Background(), map[string]string{"GG_CONVERSATION_ID": "conv-sb", "GG_PROJECT_ID": "proj-sb"})
+	args, _ := json.Marshal(map[string]string{"command": command})
+	res := ex.Execute(ctx, ToolCall{ID: "1", Name: "run_command", Arguments: args})
+	if res.IsError {
+		t.Fatalf("sandboxed run_command error: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "127.0.0.1:7777") {
+		t.Fatalf("sandboxed output missing env: %s", res.Output)
 	}
 }

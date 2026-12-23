@@ -334,6 +334,9 @@ func TestCheckpointRewindChatAndBoth(t *testing.T) {
 	if cps, err := eng3.ListCheckpoints(CheckpointFilter{ConversationID: conv3.ID}); err != nil || len(cps) != 0 {
 		t.Fatalf("orphan checkpoints after delete: %+v err=%v", cps, err)
 	}
+	if refs, _ := eng3.git(ctx, "", "", nil, "for-each-ref", "--format=%(refname)", "refs/checkpoints/"); strings.Contains(string(refs), cp3.ID) {
+		t.Fatalf("orphan shadow ref remained: %s", refs)
+	}
 	if _, err := eng3.Rewind(ctx, cp3.ID, RewindCodeAndChat, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted conversation rewind err = %v", err)
 	}

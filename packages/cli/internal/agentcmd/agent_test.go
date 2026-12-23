@@ -856,3 +856,100 @@ func TestLoadServerEnv(t *testing.T) {
 		t.Fatalf("corrupt state env = %v", env)
 	}
 }
+
+func TestHeadlessModesProjectAndWorkspaceAgent(t *testing.T) {
+	env := setupHeadless(t)
+	// accept-edits approves write_file Ask without skip flag.
+	code, out, errOut := runHeadless(t, env.ws, "-p", "write note", "--model", "openai/test-model", "--mode", "accept-edits")
+	if code != 0 || out != "denied final\n" {
+		t.Fatalf("accept-edits exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	env.mu.Lock()
+	last := env.toolMs[len(env.toolMs)-1]
+	env.mu.Unlock()
+	if !strings.Contains(last, `"isError":false`) {
+		t.Fatalf("accept-edits write result = %s", last)
+	}
+	// auto mode without a sandbox denies Ask tools.
+	env.mu.Lock()
+	env.toolMs = nil
+	env.mu.Unlock()
+	code, out, errOut = runHeadless(t, env.ws, "-p", "write note", "--model", "openai/test-model", "--mode", "auto")
+	if code != 0 || out != "denied final\n" {
+		t.Fatalf("auto no-sandbox exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	env.mu.Lock()
+	last = env.toolMs[len(env.toolMs)-1]
+	env.mu.Unlock()
+	if !strings.Contains(last, `"isError":true`) || !strings.Contains(last, "approval denied") {
+		t.Fatalf("auto no-sandbox result = %s", last)
+	}
+	// proceed-in-sandbox without a sandbox denies read.
+	env.mu.Lock()
+	env.toolMs = nil
+	env.mu.Unlock()
+	code, out, errOut = runHeadless(t, env.ws, "-p", "deny read", "--model", "openai/test-model", "--settings", `{"toolPermission":"proceed-in-sandbox"}`)
+	if code != 0 || out != "denied final\n" {
+		t.Fatalf("proceed-in-sandbox exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	env.mu.Lock()
+	last = env.toolMs[len(env.toolMs)-1]
+	env.mu.Unlock()
+	if !strings.Contains(last, `"isError":true`) {
+		t.Fatalf("proceed-in-sandbox result = %s", last)
+	}
+
+	// --project must exist; a valid project id binds new conversations.
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--project", "00000000-0000-4000-8000-000000000000"); code != 1 || !strings.Contains(errOut, "not found") {
+		t.Fatalf("missing project exit=%d stderr=%q", code, errOut)
+	}
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := store.CreateProject(daemon.CreateProjectInput{Name: "proj", Path: env.ws})
+	if err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	store.Close()
+	code, out, errOut = runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--project", project.ID, "--output-format", "json")
+	if code != 0 {
+		t.Fatalf("project run exit=%d stderr=%q", code, errOut)
+	}
+	var res daemon.TurnResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatal(err)
+	}
+	store, err = daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := store.GetConversation(res.ConversationID)
+	store.Close()
+	if err != nil || conv.ProjectID != project.ID {
+		t.Fatalf("conversation project = %+v err=%v", conv, err)
+	}
+
+	// Workspace agent persona is ignored while untrusted, then loaded once trusted.
+	agentsDir := filepath.Join(env.ws, ".agents", "agents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "local.md"), []byte("Workspace persona."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--agent", "local"); code != 1 || !strings.Contains(errOut, "not found") {
+		t.Fatalf("untrusted workspace agent exit=%d stderr=%q", code, errOut)
+	}
+	var trustBuf, trustErr bytes.Buffer
+	if code := trustcmd.Run([]string{"add", env.ws}, env.ws, strings.NewReader(""), &trustBuf, &trustErr); code != 0 {
+		t.Fatalf("trust add exit=%d stderr=%q", code, trustErr.String())
+	}
+	if code, out, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--agent", "local"); code != 0 || out != "hello json\n" {
+		t.Fatalf("trusted workspace agent exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if strings.Contains(out+errOut, testSecret) {
+		t.Fatal("secret leaked")
+	}
+}
