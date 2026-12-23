@@ -469,7 +469,7 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon` and `agentcmd`. Live NeuralWatt: `--json-schema` enforced JSON reply (`{"status":"ok"}`, exit 0); `--effort high --settings '{"checkpoints":{"enabled":false}}'` turn succeeded.
 
-### A3 remainder — Agent Personas, Add-Dir, Log File, Stream-JSON Output (2026-12-23)
+### A3 remainder — Agent Personas, Add-Dir, Log File, Stream-JSON Output (2026-12-23, commit `ab97962`)
 
 **Shipped:**
 * `packages/cli/internal/agentcmd/agent.go`:
@@ -526,7 +526,7 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 10. ~~Context/compaction policy + pinned global rules (PRD-MOD-003)~~ — done (`d13b966`); interactive Ask prompt and `/compact` still deferred.
 11. ~~**A1:** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume~~ — done (`2888477`); monthly/token ceilings + banner remain open.
 12. ~~**A2:** context/compaction/router gaps — Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation~~ — done (`ef09f97`; `/compact` slash waits on A7).
-13. ~~**A3:** settings + flags parity~~ — done (`e043bc2` + 2026-12-23 A3 remainder commit); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
+13. ~~**A3:** settings + flags parity~~ — done (`e043bc2`, `ab97962`); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
 14. **Next (A4):** daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
 15. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
 16. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.

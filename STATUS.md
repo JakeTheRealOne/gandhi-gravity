@@ -2,7 +2,7 @@
 
 Read this file with `AGENTS.md` and `docs/IMPLEMENTATION.md`. **`specs/` is the single source of truth** (PRD `specs/gandhi_gravity_prd.md`, FSD `specs/gandhi_gravity_fsd.md`, UI components `specs/gandhi_gravity_stitch_ui_components.md`, design system `specs/gandhi_gravity_design_system.md`). `AGENTS.md` holds the non-negotiable rules and invariants; `docs/IMPLEMENTATION.md` holds the detailed per-slice decisions, tests, and `shortcut:` notes. This file maps implementation status onto every spec requirement, feature, command, flag, tool, and UI component, and carries the next-step roadmap and MVP gates in §5.
 
-**Branch:** `dev` · **Last updated:** 2026-12-23 · **Latest verified code commit:** `6b0b429`
+**Branch:** `dev` · **Last updated:** 2026-12-23 · **Latest verified code commit:** `ab97962`
 
 **Verification snapshot (2026-12-23):** `gofmt -l packages` clean · `go vet` clean on all modules · `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` pass · `CGO_ENABLED=1 go test -race ...` pass · `CGO_ENABLED=0` cross-builds for linux/amd64, darwin/arm64, windows/amd64 pass · `go mod verify` passes in all four modules. Sandbox live confinement is exercised on Windows AppContainer only; macOS/Linux backends are compile-checked + unit-tested (live sandbox tests skip when `sandbox-exec`/`bwrap` is unavailable).
 
@@ -463,7 +463,7 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 
 ### 5.2 Immediate next slice
 
-**A1** (`2888477`), **A2** (`ef09f97`), and **A3** (`e043bc2` + this slice) are implemented. **Next: A4 — daemon/security gaps**:
+**A1** (`2888477`), **A2** (`ef09f97`), and **A3** (`e043bc2`, `ab97962`) are implemented. **Next: A4 — daemon/security gaps**:
 * `gg server` attachment (`--server` flag) and child-env injection of `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID`.
 * `DeleteConversation` orphan shadow-checkpoint cleanup; `gg local` discovery/status; Unix sandbox live verification; real OS keyring verification; Restricted Mode gating for workspace configs as loaders land.
 * Deferred A3 leftovers: `--input-format json|stream-json`, `GG_LOCAL_MAX_CONCURRENCY`, reserved settings-key enforcement (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`), `gg checkpoints` reading `checkpoints` settings, sandbox binding for `--add-dir`.
