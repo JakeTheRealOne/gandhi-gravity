@@ -3,6 +3,7 @@ package agentcmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -584,5 +585,43 @@ func TestHeadlessSpendCapsPauseWarnAndResume(t *testing.T) {
 	}
 	if strings.Contains(out+errOut, testSecret) {
 		t.Fatal("secret leaked")
+	}
+}
+
+func TestPromptCompactionChoice(t *testing.T) {
+	info := daemon.CompactionAskInfo{EstimatedTokens: 900, Ceiling: 1000, ThresholdPct: 85, EntryCount: 4}
+	cases := []struct {
+		name    string
+		input   string
+		want    daemon.CompactionDecision
+		wantErr bool
+	}{
+		{"compact now", "1\n", daemon.CompactionDecision{Action: daemon.CompactionActionCompactNow}, false},
+		{"continue", "3\n", daemon.CompactionDecision{Action: daemon.CompactionActionContinue}, false},
+		{"partial", "2\n1-2\n", daemon.CompactionDecision{Action: daemon.CompactionActionSummarizePartial, FromIndex: 1, ToIndex: 2}, false},
+		{"partial comma", "2\n0,3\n", daemon.CompactionDecision{Action: daemon.CompactionActionSummarizePartial, FromIndex: 0, ToIndex: 3}, false},
+		{"unknown choice", "9\n", daemon.CompactionDecision{}, true},
+		{"missing range", "2\n", daemon.CompactionDecision{}, true},
+		{"reversed range", "2\n3-1\n", daemon.CompactionDecision{}, true},
+		{"out of range", "2\n0-9\n", daemon.CompactionDecision{}, true},
+		{"eof", "", daemon.CompactionDecision{}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			got, err := promptCompactionChoice(strings.NewReader(tc.input), &out, info)
+			if tc.wantErr {
+				if !errors.Is(err, daemon.ErrInvalidInput) {
+					t.Fatalf("err=%v", err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("got=%+v err=%v want=%+v", got, err, tc.want)
+			}
+			if !strings.Contains(out.String(), "Compact Now") || !strings.Contains(out.String(), "Summarize Partial Range") || !strings.Contains(out.String(), "Continue Without Compacting") {
+				t.Fatalf("prompt=%q", out.String())
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -22,6 +23,34 @@ type errCompactionPause struct{}
 func (errCompactionPause) Error() string {
 	return "daemon: context threshold reached (compactionMode=ask); compact the conversation or continue with compactionMode=off"
 }
+
+// Compaction actions returned by a CompactionAsker when compactionMode=ask.
+const (
+	CompactionActionCompactNow       = "compact_now"
+	CompactionActionSummarizePartial = "summarize_partial"
+	CompactionActionContinue         = "continue"
+)
+
+// CompactionAskInfo describes why compactionMode=ask paused so a surface can
+// offer Compact Now / Summarize Partial Range / Continue Without Compacting.
+type CompactionAskInfo struct {
+	EstimatedTokens int64
+	Ceiling         int64
+	ThresholdPct    int
+	EntryCount      int
+}
+
+// CompactionDecision is the user's choice. For summarize_partial the inclusive
+// range FromIndex..ToIndex is compressed into one summary entry.
+type CompactionDecision struct {
+	Action    string
+	FromIndex int
+	ToIndex   int
+}
+
+// CompactionAsker is invoked on threshold when compactionMode=ask. A nil asker
+// preserves the headless pause behavior (ErrCompactionPause).
+type CompactionAsker func(ctx context.Context, info CompactionAskInfo) (CompactionDecision, error)
 
 // EstimateTokens is a deterministic local token estimate (~4 UTF-8 runes per
 // token). shortcut: no provider tokenizer; replace if exact accounting matters.

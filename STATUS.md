@@ -59,8 +59,8 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | :--- | :--- | :--- | :--- |
 | PRD-MOD-001 | Editable model registry & full parameter control | Done | `models.json` schema + strict validation, catalog sync preserving edits, `gg models list/add/edit/sync/router`. Per-conversation composer overrides and the Settings "Models & Parameters" UI (FSD §5.1) pending. |
 | PRD-MOD-002 | 100% locally runnable inference & hardware governor | On it | Local provider adapters (`ollama`, `lmstudio`, `vllm`, `litert-lm` store/probe), `--offline` blocking, process-wide `LocalGPUGovernor` (default 1). Missing: **`llama.cpp`/`llama-server`** runtime support, LiteRT specifics, RAM/VRAM detection badges (*Fits in VRAM* / *Partial Offload* / *Too Large*), `settings.localMaxConcurrency`/`GG_LOCAL_MAX_CONCURRENCY` wiring, UI Local Runtimes manager. |
-| PRD-MOD-003 | User-controlled context size & compaction policy | On it | Ceiling precedence, `auto`/`ask`/`off` modes (50–95%), dedicated `compactionModel`, pinned `AGENTS.md`/`GANDHI.md` never evicted, `--context-size`, `--auto-compact`, env vars, settings.json read, `gg conversations compact`. Gaps: **`Ask Before Compacting` does not offer the three choices** (`Compact Now` / `Summarize Partial Range` / `Continue Without Compacting` — headless only pauses); summary usage not recorded in cost ledger; `state.summary` not updated; `/compact` slash and UI slider/popover pending. |
-| PRD-MOD-004 | `Auto` smart model router | On it | 4-slot mapping (`fast`, `coding`, `reasoning`, `localPrivate`), deterministic complexity heuristic, offline→local selection, `Auto -> <model>` attribution. Gaps: FSD §7.5 classifier inputs **token length, slash command, tool/diff presence, error stack traces** are not used (prompt text only); **`openrouter/auto` delegation** not implemented; UI model picker at top pending. |
+| PRD-MOD-003 | User-controlled context size & compaction policy | On it | Ceiling precedence, `auto`/`ask`/`off` modes (50–95%), dedicated `compactionModel`, pinned `AGENTS.md`/`GANDHI.md` never evicted, `--context-size`, `--auto-compact`, env vars, settings.json read, `gg conversations compact`. `Ask Before Compacting` now offers **Compact Now / Summarize Partial Range / Continue Without Compacting** via `CompactionAsker` (interactive on a `gg -p` TTY; non-TTY still pauses with `ErrCompactionPause`); summary usage is recorded in the cost ledger and `state.summary` is updated. Remaining: `/compact` slash (slash runtime A7), UI slider/popover, partial range picker UI. |
+| PRD-MOD-004 | `Auto` smart model router | Done | 4-slot mapping (`fast`, `coding`, `reasoning`, `localPrivate`), deterministic classifier using FSD §7.5 inputs (prompt signals, slash command, estimated token length, tool history, diff presence, stack traces), offline→local selection, `Auto -> <model>` attribution; `openrouter/auto` delegation is supported by mapping a slot to an `openrouter/auto` profile. Remaining: UI model picker at top (UI section). |
 | PRD-MOD-005 | Cross-provider `Orchestrator` pairing | To do | `--model orchestrator` currently returns `ErrUnsupportedModelRef`; planner/executor pairing + escalation not built. |
 | PRD-MOD-006 | Pluggable multimodal adapters (voice/image/web search) | To do | Not started. |
 
@@ -219,7 +219,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/btw` | To do | |
 | `/changelog` | To do | |
 | `/clear` (`/new`) | To do | |
-| `/compact` | On it | Compaction engine + `gg conversations compact` exist; slash runtime absent. |
+| `/compact` | On it | Compaction engine, `gg conversations compact`, and Ask choices (`CompactionAsker` / TTY prompt) exist; slash runtime absent. |
 | `/config` (`/settings`) | To do | Settings file is read-only today. |
 | `/context` | On it | Ceiling config + `--context-size` exist; slash/UI absent. |
 | `/copy` | To do | |
@@ -348,7 +348,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | §7.4 `/review` pipeline (targets `--branch`/`--stack`/PR/path, `--fix`, finding schema) | To do | Not started. |
 | §7.4 `/security-review` pipeline (taint analysis, CWE/OWASP, scope footer, `--fix`) | To do | Not started. |
 | Built-in subagents (`self`, `research`, `browser`, `image-generator`) | To do | Not started. |
-| `Auto` router complexity selection (<5 ms) | On it | Keyword/length prompt heuristic in `<5ms`; missing FSD §7.5 inputs (token length, slash command, tool/diff presence, error stack traces) and `openrouter/auto` delegation. |
+| `Auto` router complexity selection (<5 ms) | Done | Deterministic heuristic over prompt + FSD §7.5 turn context (slash command, estimated token length ≥32k, tool history, diff markers, stack traces) in `<5ms`; `openrouter/auto` delegation via a slot mapped to an `openrouter/auto` profile. |
 | `Orchestrator` (planner/executor pairing + escalation) | To do | Explicitly unsupported today. |
 | Local GPU Concurrency Queue Governor | Done | Process-wide default limit 1 (`LocalMaxConcurrency` option, cap 32); settings/env wiring pending. |
 | `/swarm`, `/boost`, `/teamwork`, `/run-workflow` | To do | Not started. |
@@ -456,18 +456,17 @@ Timing is stated as slice counts and test gates, not calendar dates — the repo
 ### 5.1 What you can test today (headless CLI alpha)
 
 Yes, today — through the terminal, without a TUI or any UI:
-* `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing, `--offline`, checkpoints, `--context-size`, `--auto-compact`, spend caps (`spendCaps` in settings, `--max-spend`, `GG_MAX_SPEND_USD`), `--print-timeout`, `-c`/`--conversation` resume, text or `--output-format json` (incl. `spendWarnings`).
+* `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing with FSD §7.5 complexity inputs, `--offline`, checkpoints, `--context-size`, `--auto-compact` (interactive Ask choices on a TTY), spend caps (`spendCaps` in settings, `--max-spend`, `GG_MAX_SPEND_USD`), `--print-timeout`, `-c`/`--conversation` resume, text or `--output-format json` (incl. `spendWarnings`).
 * Management commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`.
 
 Not testable by a user yet: interactive TUI / slash commands, spend-cap pause banner UI, Desktop App / Remote Control Web UI, review/security-review workflows, Agent Blame, multi-agent, browser, voice/remote.
 
 ### 5.2 Immediate next slice
 
-**A1 — PRD-OSS-005 Spend circuit breakers:** implemented in the working tree (headless USD caps + warnings + clean pause/resume; open items: monthly/token ceilings, interactive banner, `/cost cap`). **Next: A2** — finish context/compaction/router gaps:
-* Interactive `Ask Before Compacting` choices (Compact Now / Summarize Partial Range / Continue Without Compacting) instead of headless-only pause; `/compact` slash.
-* Record compaction summary token usage in the cost ledger and update `conversation.state.summary`.
-* Extend `Auto` classifier inputs (FSD §7.5: transcript token length, slash command, tool/diff presence, error stack traces) and `openrouter/auto` delegation (PRD-MOD-004).
-* Tests: Ask choice paths, summary usage ledger entry, classifier input cases, `openrouter/auto` config path.
+**A1 — PRD-OSS-005 Spend circuit breakers** (committed `2888477`) and **A2 — context/compaction/router gaps** (working tree) are implemented. **Next: A3 — settings + flags parity**:
+* Reconcile `permissions` path (`cli/settings.json` per FSD §5.2 vs `config/settings.json`), wire remaining §5.2 settings keys (`localMaxConcurrency`, `checkpoints`, `agentBlame`, `shell`, `offlineMode`, `model`, `agentMode`, `toolPermission`, …).
+* Startup flags: `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--agent`, `--add-dir`, `--project`/`--new-project`/`--log-file`, `--server`/`--no-server`, `stream-json` input/output formats.
+* Tests: flag/env/settings precedence, JSON schema-validated output, settings writers preserving unrelated keys.
 
 ### 5.3 Roadmap to CLI MVP (ordered slices)
 
@@ -476,7 +475,7 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 | Step | Slice | Spec refs | Depends on |
 | :--- | :--- | :--- | :--- |
 | **A1** | Spend circuit breakers (USD caps, 80% warnings, clean pause/resume; monthly/token ceilings + banner open) | PRD-OSS-005, FSD §3.2/§5.2 | — implemented (working tree) |
-| **A2** | Finish context/compaction/router gaps: interactive `Ask` choices (Compact Now / Summarize Partial Range / Continue), summary usage in ledger + `state.summary`; Auto classifier FSD inputs + `openrouter/auto` delegation | PRD-MOD-003, PRD-MOD-004, FSD §7.5 | — |
+| **A2** | Finish context/compaction/router gaps: Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation (implemented in working tree; `/compact` slash waits on A7) | PRD-MOD-003, PRD-MOD-004, FSD §7.5 | — implemented |
 | **A3** | Settings + flags parity: reconcile `permissions` path (`cli/settings.json` per FSD §5.2), settings read/write for all §5.2 keys (`localMaxConcurrency`, `checkpoints`, `agentBlame`, `shell`, `offlineMode`, `model`, `agentMode`, `toolPermission`, …), startup flags `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--agent`, `--add-dir`, `--project`/`--new-project`/`--log-file`, `--server`/`--no-server`, `stream-json` formats | FSD §3.2, §5.2 | — |
 | **A4** | Daemon/security gaps: `gg server` injection of `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` + attach; `DeleteConversation` orphan checkpoint cleanup; `gg local` discovery/status; Unix sandbox live verification (macOS/Linux hosts); real OS keyring verification; Restricted Mode gating as loaders land | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings |
 | **A5** | Agent Blame provenance backend + `gg blame` / `/blame` | PRD-CAP-012, FSD §3.1 `gg blame`, §7.3 | A4 (store/transcript) |

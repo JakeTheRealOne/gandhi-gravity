@@ -2,6 +2,7 @@
 package agentcmd
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
+	"golang.org/x/term"
 )
 
 const usageText = `Usage: gg -p <prompt> [flags]
@@ -31,7 +33,7 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --sandbox                       Confine run_command via Seatbelt / bubblewrap / AppContainer.
   --shell <shell>                 run_command shell: auto, pwsh, powershell, bash, zsh, wsl, or a path.
   --context-size <tokens>         Override the effective context ceiling (0 = use model profile).
-  --auto-compact <85%|ask|off>    Compaction policy (default from settings.json: auto at 85%).
+  --auto-compact <85%|ask|off>    Compaction policy (default from settings.json: auto at 85%; ask prompts on a TTY, otherwise pauses).
   --max-spend <usd>               Ephemeral hard-pause session spend cap in USD (0 = off).
   --disable-slash-commands        Pass leading "/" prompts literally (slash commands are not implemented yet).
   --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
@@ -41,7 +43,6 @@ Environment: GG_VAULT_PASSPHRASE_FILE, GG_OFFLINE=1, GG_CONTEXT_SIZE, GG_AUTO_CO
 `
 
 func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
-	_ = stdin
 	fs := flag.NewFlagSet("gg", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
@@ -214,14 +215,21 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	if err != nil {
 		return fail(stderr, err)
 	}
+	var asker daemon.CompactionAsker
+	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		asker = func(_ context.Context, info daemon.CompactionAskInfo) (daemon.CompactionDecision, error) {
+			return promptCompactionChoice(stdin, stderr, info)
+		}
+	}
 	agent, err := daemon.NewAgent(daemon.AgentOptions{
-		Store:       store,
-		Models:      registry,
-		Chat:        v,
-		Tools:       tools,
-		Checkpoints: checkpoints,
-		Compaction:  compaction,
-		SpendCaps:   spendCaps,
+		Store:           store,
+		Models:          registry,
+		Chat:            v,
+		Tools:           tools,
+		Checkpoints:     checkpoints,
+		Compaction:      compaction,
+		SpendCaps:       spendCaps,
+		CompactionAsker: asker,
 	})
 	if err != nil {
 		return fail(stderr, err)
@@ -322,6 +330,44 @@ func resolveCompactionConfig(contextSize int64, contextSizeSet bool, autoCompact
 		return daemon.CompactionConfig{}, 2
 	}
 	return cfg, 0
+}
+
+// promptCompactionChoice implements the interactive Ask Before Compacting
+// menu: Compact Now, Summarize Partial Range, or Continue Without Compacting.
+func promptCompactionChoice(stdin io.Reader, out io.Writer, info daemon.CompactionAskInfo) (daemon.CompactionDecision, error) {
+	r := bufio.NewReader(stdin)
+	fmt.Fprintf(out, "gg: context threshold reached (%d/%d estimated tokens, threshold %d%%). Choose [1] Compact Now, [2] Summarize Partial Range, [3] Continue Without Compacting: ", info.EstimatedTokens, info.Ceiling, info.ThresholdPct)
+	line, err := r.ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		return daemon.CompactionDecision{}, fmt.Errorf("%w: compaction choice cancelled: %v", daemon.ErrInvalidInput, err)
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "1", "compact", "compact now":
+		return daemon.CompactionDecision{Action: daemon.CompactionActionCompactNow}, nil
+	case "3", "continue", "continue without compacting":
+		return daemon.CompactionDecision{Action: daemon.CompactionActionContinue}, nil
+	case "2", "partial", "summarize partial range":
+		if info.EntryCount <= 0 {
+			return daemon.CompactionDecision{}, fmt.Errorf("%w: nothing to summarize", daemon.ErrInvalidInput)
+		}
+		fmt.Fprintf(out, "gg: summarize entries FROM-TO inclusive (0-%d): ", info.EntryCount-1)
+		rangeLine, err := r.ReadString('\n')
+		if err != nil && strings.TrimSpace(rangeLine) == "" {
+			return daemon.CompactionDecision{}, fmt.Errorf("%w: partial range cancelled: %v", daemon.ErrInvalidInput, err)
+		}
+		parts := strings.FieldsFunc(strings.TrimSpace(rangeLine), func(c rune) bool { return c == '-' || c == ',' || c == ' ' })
+		if len(parts) != 2 {
+			return daemon.CompactionDecision{}, fmt.Errorf("%w: partial range must be FROM-TO", daemon.ErrInvalidInput)
+		}
+		from, err1 := strconv.Atoi(parts[0])
+		to, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || from < 0 || to < from || to >= info.EntryCount {
+			return daemon.CompactionDecision{}, fmt.Errorf("%w: partial range must be within 0-%d", daemon.ErrInvalidInput, info.EntryCount-1)
+		}
+		return daemon.CompactionDecision{Action: daemon.CompactionActionSummarizePartial, FromIndex: from, ToIndex: to}, nil
+	default:
+		return daemon.CompactionDecision{}, fmt.Errorf("%w: invalid compaction choice %q", daemon.ErrInvalidInput, strings.TrimSpace(line))
+	}
 }
 
 // resolveSpendCaps merges spendCaps from settings.json with GG_MAX_SPEND_USD

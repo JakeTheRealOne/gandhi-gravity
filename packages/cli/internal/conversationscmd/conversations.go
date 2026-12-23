@@ -327,20 +327,32 @@ func runCompact(args []string, stdout, stderr io.Writer) int {
 	if err := v.Unlock(nil); err != nil {
 		return fail(stderr, err)
 	}
-	// shortcut: compact does not record summary token usage in the cost ledger; wire it when ModelSummarizer returns usage.
 	summarizer := &daemon.ModelSummarizer{Vault: v, Registry: reg, ModelID: modelID}
-	summary, err := summarizer.Summarize(context.Background(), entries)
+	result, err := summarizer.SummarizeWithUsage(context.Background(), entries)
 	if err != nil {
+		return fail(stderr, err)
+	}
+	if _, err := store.RecordUsage(daemon.RecordUsageInput{
+		ConversationID:  id,
+		Provider:        result.Provider,
+		Model:           result.ModelID,
+		Usage:           result.Usage,
+		Pricing:         result.Pricing,
+		ReportedCostUSD: result.ReportedCostUSD,
+	}); err != nil {
 		return fail(stderr, err)
 	}
 	entry := daemon.TranscriptEntry{
 		Index:        0,
 		Role:         "summary",
-		Text:         summary,
+		Text:         result.Text,
 		CreatedAt:    time.Now().UTC().Format(time.RFC3339Nano),
 		SummaryRange: &daemon.SummaryRange{FromIndex: 0, ToIndex: len(entries) - 1},
 	}
 	if err := store.ReplaceTranscript(id, []daemon.TranscriptEntry{entry}); err != nil {
+		return fail(stderr, err)
+	}
+	if err := store.UpdateConversationSummary(id, result.Text); err != nil {
 		return fail(stderr, err)
 	}
 	if jsonOut {

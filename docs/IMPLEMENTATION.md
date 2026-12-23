@@ -369,9 +369,9 @@ This file records what has actually been implemented, the decisions behind it, a
 * `agentcmd_test.go` — invalid `--auto-compact`/`--context-size`/`GG_CONTEXT_SIZE` exit 2; ask pause through CLI with no provider call; off proceeds; auto via env + settings `compactionModel` compacts and returns `compacted: true`; secret scan.
 
 **Deferred / follow-ups / shortcuts (current state):**
-* `Ask` interactive prompt (Compact Now / Summarize Partial Range / Continue Without Compacting) is not built; headless returns `ErrCompactionPause` (exit 1) and callers must compact manually (`gg conversations compact`, `f5e7bea`) or rerun with `--auto-compact off`.
+* `Ask` interactive prompt — landed in the A2 slice below (`CompactionAsker` + TTY prompt); non-TTY headless still returns `ErrCompactionPause` (exit 1) and callers can compact manually (`gg conversations compact`, `f5e7bea`) or rerun with `--auto-compact off`.
 * `EstimateTokens` is a heuristic; no streaming token accounting or context/cost ring UI yet; request estimate ignores message tool calls and image parts.
-* Compaction summary token usage is still not recorded in the cost ledger (same gap as `ModelSummarizer`), and `conversation.state.summary` is not updated.
+* ~~Compaction summary token usage is still not recorded in the cost ledger (same gap as `ModelSummarizer`), and `conversation.state.summary` is not updated.~~ Resolved in the A2 slice below (agent auto/ask compaction + `gg conversations compact`).
 * No `/compact` slash command or settings-write path (`settings.json` is read-only here; trust writes remain the only writer).
 * Workspace `AGENTS.md` and other 5-tier customizations are not loaded yet; pinned global rules are a single concatenated cap with no per-file budget.
 * Auto compaction only runs once per turn before the model call; tool-iteration growth can still exceed the ceiling mid-turn.
@@ -415,6 +415,35 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` pass; `CGO_ENABLED=1 go test -race -count=1 ./packages/daemon/... ./packages/cli/internal/agentcmd/...` pass. Live smoke with NeuralWatt key: first turn returned answer at $0.000021 with sub-cent cap; second turn paused `spend cap reached (perSessionUsd): $0.000020 used of $0.000001 cap` exit 1; resumed with `--max-spend 0.50` exit 0.
 
+### A2 — Compaction Ask Choices, Summary Ledger/State, Auto Classifier Contexts (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/daemon/summarizer.go` — `SummaryResult{Text, Usage, Provider, ModelID, Pricing, ReportedCostUSD}`, `SummarizeWithUsage` on `ChatSummarizer` and `ModelSummarizer` (`Summarize` kept as wrapper). `summarizeViaChat` returns usage with provider fallback to `profile.ProviderAdapter`.
+* `packages/daemon/store.go` — `Store.UpdateConversationSummary(conversationID, summary)` (validates UTF-8/≤16 MiB, updates `summary` + `updated_at`/`update_time`, `ErrNotFound` when missing).
+* `packages/daemon/context_policy.go` — `CompactionActionCompactNow` / `CompactionActionSummarizePartial` / `CompactionActionContinue`, `CompactionAskInfo`, `CompactionDecision`, `CompactionAsker`.
+* `packages/daemon/agent.go`:
+  * `compactRange` summarizes `history[from..to]`, records summary usage/cost in the ledger, adds cost/usage to `TurnResult`, atomically replaces transcript via `buildPartialSummaryEntries`, stores `state.summary`, and rebuilds base messages with `baseAgentMessages`.
+  * `Ask` mode calls `CompactionAsker` when set; supports continue / compact now / summarize partial (inclusive range, validated against entry count); nil asker preserves `ErrCompactionPause`.
+  * `AutoRouteContext` + `buildAutoRouteContext` (estimated tokens incl. prompt+history, leading slash command, tool history, diff markers, stack traces); `classifyTurnSlot` checks slash command (reasoning: review/security-review/plan/…, coding: diff/rewind/fork/blame/…, utility → fast), stack traces/reasoning words, diff/tool history/coding tokens, ≥32,000 estimated tokens → reasoning, then fast. `resolveModelWithContext` / `selectAutoProfileWithContext`; legacy prompt-only helpers delegate with empty context. `openrouter/auto` delegation works by mapping a slot to an `openrouter/auto` profile (no schema change).
+* `packages/cli/internal/agentcmd/agent.go` — `promptCompactionChoice` prints `[1] Compact Now, [2] Summarize Partial Range, [3] Continue Without Compacting` on stderr and reads stdin (partial range `FROM-TO` validated); wired as `CompactionAsker` only when stdin is a TTY (`x/term`). Non-TTY keeps pause/exit 1.
+* `packages/cli/internal/conversationscmd/conversations.go` — `compact` records summary usage via `RecordUsage` (with conversation aggregate) and updates `state.summary`; removed the old shortcut comment.
+* Tests: `compaction_ask_test.go` (auto ledger + state summary; ask continue/compact-now/partial/invalid/asker error), `auto_router_context_test.go` (slash/diff/stack/tool/long-context classification, context builder, `openrouter/auto` slot), `agentcmd` `TestPromptCompactionChoice`, `conversationscmd` ledger + summary assertions.
+
+**Design decisions & invariants:**
+* Summary usage is recorded as one ledger entry (`ModelID` profile ID, provider from response or adapter, profile pricing/reported cost) before transcript replacement; a ledger failure aborts compaction leaving transcript untouched. `TurnResult` usage/cost include summary usage for agent compaction; the per-turn spend cap sees it via `res.CostUSD`.
+* Partial compaction preserves entries outside `from..to` verbatim (reindexed 0..N-1) and inserts one `role:"summary"` entry with `SummaryRange{FromIndex, ToIndex}`; `state.summary` always holds the latest compaction summary.
+* `CompactionAsker` is the surface hook for Ask choices (CLI TTY now; TUI/Desktop later). Returning an unknown action or invalid range is `ErrInvalidInput`; asker errors propagate.
+* Auto classifier thresholds are deterministic: `autoLongContextTokens = 32000`, stack markers `panic:`, `Traceback (most recent call last)`, `goroutine `, `stack trace`; diff markers `diff --git`, `@@ -`, `--- a/` + `+++ b/`.
+* **shortcut:** checkpoint `Rewind` summarize_tail/summarize_prefix (`TurnSummarizer`) still does not record usage in the ledger (only agent compaction and `gg conversations compact` do).
+* **shortcut:** `/compact` slash and partial-range picker UI wait on the slash runtime/UI slices; TTY prompt is line-based with a single attempt (invalid input aborts with `ErrInvalidInput`).
+
+**Deferred / follow-ups:**
+* `/compact` slash command, UI slider/popover and partial range picker (A7/UI).
+* Checkpoint engine summary modes ledger recording.
+* `openrouter/auto` delegation requires a profile with slug `openrouter/auto` mapped to a slot; no dedicated `autoRouter` field in the schema.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `agentcmd`, `conversationscmd`. Live NeuralWatt check: `gg conversations compact` on a conversation added a second ledger entry (entries 1→2, cost $0.000063532→$0.00010782) and returned the summary.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)
@@ -454,10 +483,11 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 8. ~~`gg server` + CLI management commands (`gg models`, `gg cost`, `gg checkpoints`, `gg conversations`, `-c` resume)~~ — done (`f5e7bea`); daemon attachment/env injection still deferred.
 9. ~~`Auto` complexity routing + local GPU concurrency governor (PRD-MOD-002/004)~~ — done (`33bac89`, heuristic + per-process governor; settings/CLI wiring deferred).
 10. ~~Context/compaction policy + pinned global rules (PRD-MOD-003)~~ — done (`d13b966`); interactive Ask prompt and `/compact` still deferred.
-11. ~~**A1:** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume~~ — implemented in working tree (see slice above); monthly/token ceilings + banner remain open.
-12. **Next (A2):** context/compaction/router gaps — interactive Ask choices, summary usage in cost ledger + `state.summary`, Auto classifier FSD §7.5 inputs + `openrouter/auto` delegation.
-13. **CLI MVP path:** A3 settings + flags parity → A4 daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
-14. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
-15. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
+11. ~~**A1:** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume~~ — done (`2888477`); monthly/token ceilings + banner remain open.
+12. ~~**A2:** context/compaction/router gaps — Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation~~ — implemented in working tree (`/compact` slash waits on A7).
+13. **Next (A3):** settings + flags parity — reconcile `permissions` path, wire remaining settings keys, add startup flags (`--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--agent`, `--add-dir`, `--project`/`--new-project`/`--log-file`, `--server`/`--no-server`, `stream-json`).
+14. **CLI MVP path:** A4 daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+15. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
+16. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 
 Full slice details, dependencies, and gate definitions live in `STATUS.md` §5.1–§5.5.

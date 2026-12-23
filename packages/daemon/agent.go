@@ -52,24 +52,26 @@ type AgentOptions struct {
 	SystemPrompt        string
 	LocalMaxConcurrency int // local GPU concurrency limit; 0 = 1, values > 32 are clamped to 32
 	Compaction          CompactionConfig
-	GlobalRulesDir      string    // pinned AGENTS.md/GANDHI.md dir; default ~/.gandhi-gravity/config
-	SpendCaps           SpendCaps // optional USD spend circuit breakers (PRD-OSS-005)
+	GlobalRulesDir      string          // pinned AGENTS.md/GANDHI.md dir; default ~/.gandhi-gravity/config
+	SpendCaps           SpendCaps       // optional USD spend circuit breakers (PRD-OSS-005)
+	CompactionAsker     CompactionAsker // interactive compaction choices when compactionMode=ask
 }
 
 // Agent runs single-turn prompt execution: model calls, tool-call round trips
 // through ToolExecutor, transcript/ledger recording, and pre-turn checkpoints.
 type Agent struct {
-	store          *Store
-	models         *ModelRegistry
-	chat           ChatClient
-	tools          *ToolExecutor
-	checkpoints    *CheckpointEngine
-	maxIterations  int
-	systemPrompt   string
-	localGPU       *LocalGPUGovernor
-	compaction     CompactionConfig
-	globalRulesDir string
-	spendCaps      SpendCaps
+	store           *Store
+	models          *ModelRegistry
+	chat            ChatClient
+	tools           *ToolExecutor
+	checkpoints     *CheckpointEngine
+	maxIterations   int
+	systemPrompt    string
+	localGPU        *LocalGPUGovernor
+	compaction      CompactionConfig
+	globalRulesDir  string
+	spendCaps       SpendCaps
+	compactionAsker CompactionAsker
 }
 
 func NewAgent(opts AgentOptions) (*Agent, error) {
@@ -107,17 +109,18 @@ func NewAgent(opts AgentOptions) (*Agent, error) {
 		return nil, err
 	}
 	return &Agent{
-		store:          opts.Store,
-		models:         opts.Models,
-		chat:           opts.Chat,
-		tools:          opts.Tools,
-		checkpoints:    opts.Checkpoints,
-		maxIterations:  maxIter,
-		systemPrompt:   opts.SystemPrompt,
-		localGPU:       governor,
-		compaction:     compaction,
-		globalRulesDir: opts.GlobalRulesDir,
-		spendCaps:      opts.SpendCaps,
+		store:           opts.Store,
+		models:          opts.Models,
+		chat:            opts.Chat,
+		tools:           opts.Tools,
+		checkpoints:     opts.Checkpoints,
+		maxIterations:   maxIter,
+		systemPrompt:    opts.SystemPrompt,
+		localGPU:        governor,
+		compaction:      compaction,
+		globalRulesDir:  opts.GlobalRulesDir,
+		spendCaps:       opts.SpendCaps,
+		compactionAsker: opts.CompactionAsker,
 	}, nil
 }
 
@@ -176,7 +179,16 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 			requested = "auto"
 		}
 	}
-	profile, auto, err := a.resolveModel(requested, in.Prompt, in.Offline)
+	var existingHistory []TranscriptEntry
+	if convID != "" {
+		var err error
+		existingHistory, err = a.store.ReadTranscript(convID)
+		if err != nil {
+			return TurnResult{}, err
+		}
+	}
+	routeCtx := buildAutoRouteContext(in.Prompt, existingHistory)
+	profile, auto, err := a.resolveModelWithContext(requested, in.Prompt, in.Offline, routeCtx)
 	if err != nil {
 		return TurnResult{}, err
 	}
@@ -267,46 +279,49 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	pending = append(pending, vault.ChatMessage{Role: "user", Content: in.Prompt})
 
 	ceiling := effectiveContextCeiling(profile, conv, a.compaction)
-	if len(history) > 0 && thresholdReached(estimateRequestTokens(pending, toolDefs), ceiling, a.compaction.ThresholdPct) {
+	estimated := estimateRequestTokens(pending, toolDefs)
+	if len(history) > 0 && thresholdReached(estimated, ceiling, a.compaction.ThresholdPct) {
+		var compacted []TranscriptEntry
 		switch a.compaction.Mode {
 		case "off":
 		case "ask":
-			return res, ErrCompactionPause
+			if a.compactionAsker == nil {
+				return res, ErrCompactionPause
+			}
+			dec, err := a.compactionAsker(ctx, CompactionAskInfo{
+				EstimatedTokens: estimated,
+				Ceiling:         ceiling,
+				ThresholdPct:    a.compaction.ThresholdPct,
+				EntryCount:      len(history),
+			})
+			if err != nil {
+				return res, err
+			}
+			switch dec.Action {
+			case CompactionActionContinue:
+			case CompactionActionCompactNow:
+				compacted, err = a.compactRange(ctx, convID, history, 0, len(history)-1, &res)
+			case CompactionActionSummarizePartial:
+				if dec.FromIndex < 0 || dec.ToIndex < dec.FromIndex || dec.ToIndex >= len(history) {
+					return res, fmt.Errorf("%w: invalid partial compaction range %d-%d for %d entries", ErrInvalidInput, dec.FromIndex, dec.ToIndex, len(history))
+				}
+				compacted, err = a.compactRange(ctx, convID, history, dec.FromIndex, dec.ToIndex, &res)
+			default:
+				return res, fmt.Errorf("%w: unknown compaction action %q", ErrInvalidInput, dec.Action)
+			}
+			if err != nil {
+				return res, err
+			}
 		case "auto":
-			modelsCfg, err := a.models.Load()
+			var err error
+			compacted, err = a.compactRange(ctx, convID, history, 0, len(history)-1, &res)
 			if err != nil {
 				return res, err
 			}
-			modelID, err := compactionModelID(a.compaction, modelsCfg)
-			if err != nil {
-				return res, fmt.Errorf("%w: %w", ErrCompactionFailed, err)
-			}
-			// shortcut: compaction summary token usage is not recorded in the cost ledger.
-			summarizer := &ChatSummarizer{Chat: a.chat, Registry: a.models, ModelID: modelID}
-			summary, err := summarizer.Summarize(ctx, history)
-			if err != nil {
-				return res, fmt.Errorf("%w: %w", ErrCompactionFailed, err)
-			}
-			entry := TranscriptEntry{
-				Index:        0,
-				Role:         "summary",
-				Text:         summary,
-				CreatedAt:    a.store.now().UTC().Format(time.RFC3339Nano),
-				SummaryRange: &SummaryRange{FromIndex: 0, ToIndex: len(history) - 1},
-			}
-			if err := a.store.ReplaceTranscript(convID, []TranscriptEntry{entry}); err != nil {
-				return res, err
-			}
-			history = []TranscriptEntry{entry}
-			res.Compacted = true
-			baseMessages = make([]vault.ChatMessage, 0, 3)
-			if pinnedRules != "" {
-				baseMessages = append(baseMessages, vault.ChatMessage{Role: "system", Content: pinnedRules})
-			}
-			if a.systemPrompt != "" {
-				baseMessages = append(baseMessages, vault.ChatMessage{Role: "system", Content: a.systemPrompt})
-			}
-			baseMessages = append(baseMessages, historyMessages(history)...)
+		}
+		if compacted != nil {
+			history = compacted
+			baseMessages = baseAgentMessages(pinnedRules, a.systemPrompt, history)
 		}
 	}
 
@@ -456,12 +471,91 @@ func (a *Agent) RunTurn(ctx context.Context, in TurnInput) (TurnResult, error) {
 	return res, ErrMaxToolIterations
 }
 
-// resolveModel returns the profile for an explicit profile ID or the Auto
-// router selection. Auto routing classifies the turn (see classifyPromptSlot)
-// and uses the matching slot; offline prefers local slots. When no slot is
-// chosen or the chosen slot is empty, it preserves the legacy order:
-// fallbackOrder slots, then fast, coding, reasoning, localPrivate.
+// compactRange summarizes history[from..to] into one summary entry, records
+// the summary's usage/cost in the ledger, replaces the transcript, stores
+// state.summary, and rebuilds the transcript indexes around the compressed range.
+func (a *Agent) compactRange(ctx context.Context, convID string, history []TranscriptEntry, from, to int, res *TurnResult) ([]TranscriptEntry, error) {
+	modelsCfg, err := a.models.Load()
+	if err != nil {
+		return nil, err
+	}
+	modelID, err := compactionModelID(a.compaction, modelsCfg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCompactionFailed, err)
+	}
+	summarizer := &ChatSummarizer{Chat: a.chat, Registry: a.models, ModelID: modelID}
+	sr, err := summarizer.SummarizeWithUsage(ctx, history[from:to+1])
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCompactionFailed, err)
+	}
+	ledgerEntry, err := a.store.RecordUsage(RecordUsageInput{
+		ConversationID:  convID,
+		Provider:        sr.Provider,
+		Model:           sr.ModelID,
+		Usage:           sr.Usage,
+		Pricing:         sr.Pricing,
+		ReportedCostUSD: sr.ReportedCostUSD,
+	})
+	if err != nil {
+		return nil, err
+	}
+	res.CostUSD += ledgerEntry.CostUSD
+	addUsage(&res.Usage, sr.Usage)
+	newHistory := buildPartialSummaryEntries(history, from, to, sr.Text, a.store.now().UTC().Format(time.RFC3339Nano))
+	if err := a.store.ReplaceTranscript(convID, newHistory); err != nil {
+		return nil, err
+	}
+	if err := a.store.UpdateConversationSummary(convID, sr.Text); err != nil {
+		return nil, err
+	}
+	res.Compacted = true
+	return newHistory, nil
+}
+
+func buildPartialSummaryEntries(history []TranscriptEntry, from, to int, summary, createdAt string) []TranscriptEntry {
+	out := make([]TranscriptEntry, 0, len(history)-(to-from))
+	for i := 0; i < from; i++ {
+		e := history[i]
+		e.Index = len(out)
+		out = append(out, e)
+	}
+	out = append(out, TranscriptEntry{
+		Index:        len(out),
+		Role:         "summary",
+		Text:         summary,
+		CreatedAt:    createdAt,
+		SummaryRange: &SummaryRange{FromIndex: from, ToIndex: to},
+	})
+	for i := to + 1; i < len(history); i++ {
+		e := history[i]
+		e.Index = len(out)
+		out = append(out, e)
+	}
+	return out
+}
+
+func baseAgentMessages(pinnedRules, systemPrompt string, history []TranscriptEntry) []vault.ChatMessage {
+	out := make([]vault.ChatMessage, 0, len(history)+2)
+	if pinnedRules != "" {
+		out = append(out, vault.ChatMessage{Role: "system", Content: pinnedRules})
+	}
+	if systemPrompt != "" {
+		out = append(out, vault.ChatMessage{Role: "system", Content: systemPrompt})
+	}
+	return append(out, historyMessages(history)...)
+}
+
+// resolveModel is the legacy no-context form used by direct callers/tests.
 func (a *Agent) resolveModel(requested, prompt string, offline bool) (ModelProfile, bool, error) {
+	return a.resolveModelWithContext(requested, prompt, offline, AutoRouteContext{})
+}
+
+// resolveModelWithContext returns the profile for an explicit profile ID or
+// the Auto router selection. Auto routing classifies the turn (see
+// classifyTurnSlot) and uses the matching slot; offline prefers local slots.
+// When no slot is chosen or the chosen slot is empty, it preserves the legacy
+// order: fallbackOrder slots, then fast, coding, reasoning, localPrivate.
+func (a *Agent) resolveModelWithContext(requested, prompt string, offline bool, routeCtx AutoRouteContext) (ModelProfile, bool, error) {
 	if requested == "orchestrator" {
 		return ModelProfile{}, false, fmt.Errorf("%w: %q", ErrUnsupportedModelRef, requested)
 	}
@@ -479,7 +573,7 @@ func (a *Agent) resolveModel(requested, prompt string, offline bool) (ModelProfi
 	if err != nil {
 		return ModelProfile{}, false, err
 	}
-	p, err := selectAutoProfile(cfg, prompt, offline)
+	p, err := selectAutoProfileWithContext(cfg, prompt, offline, routeCtx)
 	if err != nil {
 		return ModelProfile{}, false, err
 	}
@@ -489,18 +583,60 @@ func (a *Agent) resolveModel(requested, prompt string, offline bool) (ModelProfi
 	return p, true, nil
 }
 
-// selectAutoProfile picks the Auto router model. Routing heuristic:
+const autoLongContextTokens = 32000
+
+// AutoRouteContext carries FSD §7.5 turn-complexity inputs beyond the prompt
+// text: transcript token length, leading slash command, tool/diff presence,
+// and error stack traces.
+type AutoRouteContext struct {
+	EstimatedTokens int64
+	SlashCommand    string
+	HasToolHistory  bool
+	HasDiff         bool
+	HasStackTrace   bool
+}
+
+func buildAutoRouteContext(prompt string, history []TranscriptEntry) AutoRouteContext {
+	ctx := AutoRouteContext{EstimatedTokens: EstimateTokens(prompt), SlashCommand: slashCommandFromPrompt(prompt)}
+	var all strings.Builder
+	all.WriteString(prompt)
+	all.WriteByte('\n')
+	for _, e := range history {
+		ctx.EstimatedTokens += EstimateTokens(e.Text) + 4
+		if e.Role == "tool" {
+			ctx.HasToolHistory = true
+		}
+		all.WriteString(e.Text)
+		all.WriteByte('\n')
+	}
+	text := all.String()
+	ctx.HasDiff = strings.Contains(text, "diff --git") || strings.Contains(text, "@@ -") ||
+		(strings.Contains(text, "--- a/") && strings.Contains(text, "+++ b/"))
+	ctx.HasStackTrace = strings.Contains(text, "panic:") || strings.Contains(text, "Traceback (most recent call last)") ||
+		strings.Contains(text, "goroutine ") || strings.Contains(text, "stack trace")
+	return ctx
+}
+
+// selectAutoProfile is the legacy no-context form.
+func selectAutoProfile(cfg ModelsConfig, prompt string, offline bool) (ModelProfile, error) {
+	return selectAutoProfileWithContext(cfg, prompt, offline, AutoRouteContext{})
+}
+
+// selectAutoProfileWithContext picks the Auto router model. Routing heuristic:
 //  1. offline: localPrivate slot if it names a local provider, else the first
 //     configured slot whose model is local; if none, legacy fallback (so the
 //     caller's offline check still reports ErrOfflineBlocked).
-//  2. reasoning: debugging/architecture/algorithm/audit/"why" prompts -> reasoning.
-//  3. coding: code fences/backticks, file paths/extensions, identifiers, or
-//     fix/implement/refactor/test/compile/build/function/bug/patch/diff -> coding.
-//  4. fast: <= 80 runes or <= 12 words with no coding/reasoning signal, or
+//  2. reasoning: stack traces, debugging/architecture/algorithm/audit/"why".
+//  3. coding: diff/tool history, code fences/backticks, file paths/extensions,
+//     identifiers, or fix/implement/refactor/test/compile/build/function/bug/patch/diff.
+//  4. slash commands: review/security-review/plan/etc -> reasoning; diff/rewind/
+//     fork/blame/etc -> coding; known utility commands -> fast.
+//  5. long context (>= 32000 estimated tokens) -> reasoning.
+//  6. fast: <= 80 runes or <= 12 words with no coding/reasoning signal, or
 //     greeting/translate/format/title prompts -> fast.
-//  5. otherwise (or when the chosen slot is empty): fallbackOrder then
+//  7. otherwise (or when the chosen slot is empty): fallbackOrder then
 //     fast, coding, reasoning, localPrivate.
-func selectAutoProfile(cfg ModelsConfig, prompt string, offline bool) (ModelProfile, error) {
+func selectAutoProfileWithContext(cfg ModelsConfig, prompt string, offline bool, routeCtx AutoRouteContext) (ModelProfile, error) {
 	if !cfg.AutoRouter.Enabled {
 		return ModelProfile{}, fmt.Errorf("%w: auto routing is disabled; select a model", ErrInvalidInput)
 	}
@@ -516,7 +652,7 @@ func selectAutoProfile(cfg ModelsConfig, prompt string, offline bool) (ModelProf
 		}
 		return selectAutoFallback(cfg, order)
 	}
-	switch classifyPromptSlot(prompt) {
+	switch classifyTurnSlot(prompt, routeCtx) {
 	case "reasoning":
 		if p, ok := autoSlotProfile(cfg, "reasoning"); ok {
 			return p, nil
@@ -532,6 +668,28 @@ func selectAutoProfile(cfg ModelsConfig, prompt string, offline bool) (ModelProf
 	}
 	return selectAutoFallback(cfg, order)
 }
+
+var (
+	autoReasoningCommands = map[string]bool{
+		"review": true, "code-review": true, "security-review": true, "sec-review": true,
+		"plan": true, "boost": true, "swarm": true, "teamwork": true, "run-workflow": true,
+		"goal": true, "grill-me": true, "learn": true,
+	}
+	autoUtilityCommands = map[string]bool{
+		"help": true, "model": true, "context": true, "compact": true, "cost": true, "usage": true,
+		"vault": true, "keys": true, "clear": true, "new": true, "rename": true, "resume": true,
+		"switch": true, "conversation": true, "config": true, "settings": true, "copy": true,
+		"exit": true, "quit": true, "statusline": true, "tasks": true, "theme": true,
+		"thinking": true, "title": true, "voice": true, "record": true, "btw": true,
+		"add-dir": true, "agents": true, "open": true, "projects": true, "customizations": true,
+		"guide": true, "feedback": true, "local-models": true, "local": true,
+	}
+	autoCodingCommands = map[string]bool{
+		"diff": true, "rewind": true, "undo": true, "checkpoint": true, "fork": true,
+		"branch": true, "blame": true, "permissions": true, "mcp": true, "plugin": true,
+		"plugins": true, "migrate-agent-settings": true, "migrate-workflows": true, "skills": true,
+	}
+)
 
 func autoSlotOrder(cfg ModelsConfig) []string {
 	order := make([]string, 0, 8)
@@ -601,17 +759,59 @@ var (
 	}
 )
 
-// classifyPromptSlot returns "reasoning", "coding", "fast", or "" using a
-// deterministic keyword/length heuristic (no regex, no network, < 5ms).
+// classifyPromptSlot is the legacy prompt-only form.
 func classifyPromptSlot(prompt string) string {
+	return classifyTurnSlot(prompt, AutoRouteContext{})
+}
+
+// classifyTurnSlot returns "reasoning", "coding", "fast", or "" using a
+// deterministic heuristic over the prompt plus FSD §7.5 turn context (slash
+// command, estimated tokens, tool history, diff, stack traces; no regex, no
+// network, < 5ms).
+// slashCommandFromPrompt returns the lowercase leading slash command name
+// (e.g. "/review --fix" -> "review"), or "" when the prompt has none.
+func slashCommandFromPrompt(prompt string) string {
+	trimmed := strings.TrimSpace(prompt)
+	if !strings.HasPrefix(trimmed, "/") {
+		return ""
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 || len(fields[0]) <= 1 {
+		return ""
+	}
+	cmd := strings.ToLower(fields[0][1:])
+	if strings.ContainsAny(cmd, "/\t\r\n") {
+		return ""
+	}
+	return cmd
+}
+
+func classifyTurnSlot(prompt string, routeCtx AutoRouteContext) string {
+	cmd := strings.ToLower(strings.TrimSpace(routeCtx.SlashCommand))
+	if cmd == "" {
+		cmd = slashCommandFromPrompt(prompt)
+	}
+	if cmd != "" {
+		switch {
+		case autoReasoningCommands[cmd]:
+			return "reasoning"
+		case autoCodingCommands[cmd]:
+			return "coding"
+		case autoUtilityCommands[cmd]:
+			return "fast"
+		}
+	}
 	lower := strings.ToLower(prompt)
 	words := strings.FieldsFunc(lower, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 	rawFields := strings.Fields(lower)
-	if hasAnyWord(words, autoReasoningWords) || containsAny(lower, autoReasoningPhrases) {
+	if routeCtx.HasStackTrace || hasAnyWord(words, autoReasoningWords) || containsAny(lower, autoReasoningPhrases) {
 		return "reasoning"
 	}
-	if strings.Contains(lower, "`") || hasCodeToken(rawFields) || hasAnyWord(words, autoCodingWords) {
+	if routeCtx.HasDiff || routeCtx.HasToolHistory || strings.Contains(lower, "`") || hasCodeToken(rawFields) || hasAnyWord(words, autoCodingWords) {
 		return "coding"
+	}
+	if routeCtx.EstimatedTokens >= autoLongContextTokens {
+		return "reasoning"
 	}
 	if utf8.RuneCountInString(prompt) <= 80 || len(words) <= 12 || hasAnyWord(words, autoFastWords) {
 		return "fast"

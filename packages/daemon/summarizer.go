@@ -19,9 +19,29 @@ type ModelSummarizer struct {
 
 const summarizerSystemPrompt = "Summarize the following conversation transcript compactly. Preserve decisions, facts, file paths, commands, errors, and open tasks. Return only the summary text."
 
+// SummaryResult is a generated summary plus the usage/model metadata needed
+// to record its cost in the ledger.
+type SummaryResult struct {
+	Text            string
+	Usage           vault.Usage
+	Provider        string
+	ModelID         string
+	Pricing         PricingPer1M
+	ReportedCostUSD *float64
+}
+
 func (m *ModelSummarizer) Summarize(ctx context.Context, entries []TranscriptEntry) (string, error) {
+	res, err := m.SummarizeWithUsage(ctx, entries)
+	if err != nil {
+		return "", err
+	}
+	return res.Text, nil
+}
+
+// SummarizeWithUsage is Summarize plus usage/provider/model metadata.
+func (m *ModelSummarizer) SummarizeWithUsage(ctx context.Context, entries []TranscriptEntry) (SummaryResult, error) {
 	if m == nil || m.Vault == nil || m.Registry == nil {
-		return "", fmt.Errorf("%w: summarizer vault/registry not configured", ErrInvalidInput)
+		return SummaryResult{}, fmt.Errorf("%w: summarizer vault/registry not configured", ErrInvalidInput)
 	}
 	return summarizeViaChat(ctx, m.Vault, m.Registry, m.ModelID, m.MaxOutputTokens, entries)
 }
@@ -37,22 +57,31 @@ type ChatSummarizer struct {
 }
 
 func (m *ChatSummarizer) Summarize(ctx context.Context, entries []TranscriptEntry) (string, error) {
+	res, err := m.SummarizeWithUsage(ctx, entries)
+	if err != nil {
+		return "", err
+	}
+	return res.Text, nil
+}
+
+// SummarizeWithUsage is Summarize plus usage/provider/model metadata.
+func (m *ChatSummarizer) SummarizeWithUsage(ctx context.Context, entries []TranscriptEntry) (SummaryResult, error) {
 	if m == nil || m.Chat == nil || m.Registry == nil {
-		return "", fmt.Errorf("%w: summarizer chat/registry not configured", ErrInvalidInput)
+		return SummaryResult{}, fmt.Errorf("%w: summarizer chat/registry not configured", ErrInvalidInput)
 	}
 	return summarizeViaChat(ctx, m.Chat, m.Registry, m.ModelID, m.MaxOutputTokens, entries)
 }
 
-func summarizeViaChat(ctx context.Context, chat ChatClient, registry *ModelRegistry, modelID string, maxOutOverride int, entries []TranscriptEntry) (string, error) {
+func summarizeViaChat(ctx context.Context, chat ChatClient, registry *ModelRegistry, modelID string, maxOutOverride int, entries []TranscriptEntry) (SummaryResult, error) {
 	if len(entries) == 0 {
-		return "", fmt.Errorf("%w: nothing to summarize", ErrInvalidInput)
+		return SummaryResult{}, fmt.Errorf("%w: nothing to summarize", ErrInvalidInput)
 	}
 	profile, err := registry.Get(modelID)
 	if err != nil {
-		return "", err
+		return SummaryResult{}, err
 	}
 	if profile.VaultKeyID == "" {
-		return "", fmt.Errorf("%w: summarizer model %q has no vault key", ErrInvalidInput, profile.ID)
+		return SummaryResult{}, fmt.Errorf("%w: summarizer model %q has no vault key", ErrInvalidInput, profile.ID)
 	}
 	var transcript strings.Builder
 	for _, e := range entries {
@@ -88,11 +117,22 @@ func summarizeViaChat(ctx context.Context, chat ChatClient, registry *ModelRegis
 	}
 	resp, err := chat.Chat(ctx, profile.VaultKeyID, req)
 	if err != nil {
-		return "", err
+		return SummaryResult{}, err
 	}
 	summary := strings.TrimSpace(resp.Text)
 	if summary == "" {
-		return "", fmt.Errorf("%w: summarizer returned empty text", ErrInvalidInput)
+		return SummaryResult{}, fmt.Errorf("%w: summarizer returned empty text", ErrInvalidInput)
 	}
-	return summary, nil
+	provider := resp.Provider
+	if provider == "" {
+		provider = profile.ProviderAdapter
+	}
+	return SummaryResult{
+		Text:            summary,
+		Usage:           resp.Usage,
+		Provider:        provider,
+		ModelID:         profile.ID,
+		Pricing:         profile.PricingPer1MTokensUSD,
+		ReportedCostUSD: resp.ReportedCostUSD,
+	}, nil
 }

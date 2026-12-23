@@ -698,6 +698,34 @@ func (s *Store) UpdateConversation(conversationID string, a UpdateAnnotations) (
 	return cur, nil
 }
 
+// UpdateConversationSummary stores the latest compaction summary in the
+// conversation's state.summary and bumps update_time.
+func (s *Store) UpdateConversationSummary(conversationID, summary string) error {
+	id, err := normalizeID(conversationID, "conversation")
+	if err != nil {
+		return err
+	}
+	if !utf8.ValidString(summary) || len(summary) > maxTranscriptText {
+		return fmt.Errorf("%w: invalid conversation summary", ErrInvalidInput)
+	}
+	now := s.now().UTC()
+	res, err := s.db.Exec(
+		`UPDATE conversations SET summary = ?, updated_at = ?, update_time = ? WHERE id = ?`,
+		summary, now.UnixNano(), now.UnixNano(), id,
+	)
+	if err != nil {
+		return fmt.Errorf("daemon: update conversation summary: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // DeleteConversation permanently removes the conversation row, its brain
 // directory (transcripts and artifacts), and leaves no resume state behind.
 func (s *Store) DeleteConversation(conversationID string) error {

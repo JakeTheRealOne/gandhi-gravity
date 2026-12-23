@@ -436,6 +436,20 @@ func TestCompactReplacesTranscript(t *testing.T) {
 			entries[0].SummaryRange == nil || entries[0].SummaryRange.FromIndex != 0 || entries[0].SummaryRange.ToIndex != 1 {
 			t.Fatalf("stored transcript = %+v", entries)
 		}
+		conv, err := s.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conv.Summary != summaryText {
+			t.Fatalf("state.summary = %q", conv.Summary)
+		}
+		ledger, err := s.ListLedgerEntries(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ledger) != 1 || ledger[0].InputTokens != 10 || ledger[0].OutputTokens != 5 || ledger[0].Model != testModelID {
+			t.Fatalf("summary ledger = %+v", ledger)
+		}
 	})
 	env.mu.Lock()
 	msgs := append([]string(nil), env.msgs...)
