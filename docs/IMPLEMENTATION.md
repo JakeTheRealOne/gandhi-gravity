@@ -346,6 +346,37 @@ This file records what has actually been implemented, the decisions behind it, a
 * Governor is per-process only (no cross-process local GPU coordination); the default shared governor is not injected from `settings.json` `localMaxConcurrency`, `GG_LOCAL_MAX_CONCURRENCY`, or CLI flags yet; explicit `LocalMaxConcurrency > 0` creates a per-agent governor rather than a shared one.
 * `Chat` panic would not return the slot (no `defer` release); streaming/cancellation semantics of local requests are unchanged otherwise.
 
+### PRD-MOD-003 — User-Controlled Context Ceiling, Compaction Policy & Pinned Global Rules (2026-12-23, commit `d13b966`)
+
+**Shipped:**
+* `packages/daemon/settings.go` — `CompactionConfig`, `DefaultCompactionConfig`, `Normalize`, `ParseAutoCompact`, `CLISettings`/`CLISettingsFile` reading `~/.gandhi-gravity/cli/settings.json`, and `loadPinnedGlobalRules` (`AGENTS.md` + `GANDHI.md`).
+* `packages/daemon/context_policy.go` — `EstimateTokens`, request estimator, `effectiveContextCeiling`, `thresholdReached`, `compactionModelID`, `ErrCompactionPause`, `ErrCompactionFailed`.
+* `packages/daemon/summarizer.go` — shared `summarizeViaChat` plus `ChatSummarizer` (works with any `ChatClient`; `ModelSummarizer` keeps its API).
+* `packages/daemon/agent.go` — `AgentOptions.Compaction` + `GlobalRulesDir`; pre-call threshold check (off/ask/auto); per-turn pinned rules; `TurnResult.Compacted`.
+* `packages/cli/internal/agentcmd/agent.go` — `--context-size <tokens>`, `--auto-compact <50-95%|ask|off>`, env `GG_CONTEXT_SIZE`/`GG_AUTO_COMPACT`, merged over `settings.json` (flags > env > settings).
+* Tests: `settings_test.go`, `compaction_test.go`, plus CLI tests in `agentcmd_test.go`.
+
+**Design decisions & invariants (do not break without updating this file):**
+* **Defaults & validation:** `compactionMode="auto"`, `compactionThresholdPct=85`, `compactionModel=""`, `contextCeiling=0`, `maxRuleBytes=65536`. Zero/empty values normalize to defaults; validation requires mode ∈ `auto|ask|off`, threshold `50–95`, ceiling `0–10,000,000`, `maxRuleBytes` `1–16 MiB`, and a compaction model id with no whitespace/control chars. Settings file is sparse: missing file → defaults; unknown top-level keys (e.g. `trustedWorkspaces`) are ignored; malformed JSON/wrong types → `ErrCorrupt`, invalid values → `ErrInvalidInput`.
+* **Ceiling precedence:** `conversation.contextCeiling` > `CompactionConfig.ContextCeiling` (settings / session flag / env) > `profile.EffectiveContextSize` > `profile.MaxHardwareContext`. `0` disables the threshold check for that level.
+* **Token estimate:** deterministic local heuristic `ceil(UTF-8 runes / 4)` per text + 4 tokens per message + 4 + estimate of each tool definition JSON (`shortcut:` no provider tokenizer). Threshold triggers when `estimated*100 >= ceiling*thresholdPct`; checked before appending the prompt and only when the conversation already has transcript history (nothing to compact on an empty thread).
+* **Modes:** `off` never auto-compacts. `ask` returns `ErrCompactionPause` before any provider call or transcript mutation (caller compacts manually with `gg conversations compact` or reruns with `off`). `auto` loads `models.json`, picks `compactionModel` else `autoRouter.fast` (error `ErrCompactionFailed` wrapping `ErrInvalidInput` if none), summarizes the entire existing transcript via `ChatSummarizer`, and atomically `ReplaceTranscript` with one `role:"summary"` entry `{Index:0, SummaryRange:{0, len(history)-1}}`; any summarizer/store error returns `ErrCompactionFailed` and leaves the transcript untouched. New conversation rows created earlier in the turn may remain when compaction fails.
+* **Pinned global rules:** `AGENTS.md` then `GANDHI.md` are read from `~/.gandhi-gravity/config/` (or `AgentOptions.GlobalRulesDir`) on every turn, joined with `\n\n`, truncated to `maxRuleBytes` on a UTF-8 boundary with a `[global rules truncated at maxRuleBytes]` marker. They are prepended as the first `system` message of every model request, never written to the transcript or summarizer input, so transcript compaction cannot evict them. Read errors (other than missing) abort the turn. `AgentOptions.SystemPrompt` follows as a separate system message.
+* **CLI:** parsing errors for flags or env values exit 2; corrupt/invalid `settings.json` exits 1. `--context-size 0` explicitly clears a settings ceiling for the session; flags override env which overrides settings.
+
+**Tests:**
+* `settings_test.go` — defaults on missing file, sparse real settings with unrelated keys, table of malformed/invalid values, `Normalize`, `ParseAutoCompact`, pinned-rule concat/truncation/rune safety.
+* `compaction_test.go` — auto compaction replaces transcript, summary range, pinned rules injected on normal call and absent from summarizer/stored transcript; ask pauses with zero provider calls and unchanged transcript; off proceeds; summarizer error leaves transcript untouched; missing compaction model; ceiling precedence/estimate/threshold unit cases.
+* `agentcmd_test.go` — invalid `--auto-compact`/`--context-size`/`GG_CONTEXT_SIZE` exit 2; ask pause through CLI with no provider call; off proceeds; auto via env + settings `compactionModel` compacts and returns `compacted: true`; secret scan.
+
+**Deferred / follow-ups / shortcuts:**
+* `Ask` interactive prompt (Compact Now / Summarize Partial Range / Continue Without Compacting) is not built; headless returns `ErrCompactionPause` (exit 1) and callers must compact or rerun with `--auto-compact off`.
+* `EstimateTokens` is a heuristic; no streaming token accounting or context/cost ring UI yet; request estimate ignores message tool calls and image parts.
+* Compaction summary token usage is still not recorded in the cost ledger (same gap as `ModelSummarizer`), and `conversation.state.summary` is not updated.
+* No `/compact` slash command or settings-write path (`settings.json` is read-only here; trust writes remain the only writer).
+* Workspace `AGENTS.md` and other 5-tier customizations are not loaded yet; pinned global rules are a single concatenated cap with no per-file budget.
+* Auto compaction only runs once per turn before the model call; tool-iteration growth can still exceed the ceiling mid-turn.
+
 ---
 
 ## 3. Conventions for New Slices
@@ -366,4 +397,5 @@ This file records what has actually been implemented, the decisions behind it, a
 7. ~~Workspace Trust (Restricted Mode) + OS kernel sandboxing (PRD-SEC-002)~~ — done (commit `deb26a3`).
 8. ~~`gg server` + CLI management commands (`gg models`, `gg cost`, `gg checkpoints`, `gg conversations`, `-c` resume)~~ — done (`f5e7bea`); daemon attachment/env injection still deferred.
 9. ~~`Auto` complexity routing + local GPU concurrency governor (PRD-MOD-002/004)~~ — done (`33bac89`, heuristic + per-process governor; settings/CLI wiring deferred).
-10. Agent governance remaining: context/compaction policy (PRD-MOD-003), spend circuit breakers (PRD-OSS-005), then remaining CLI surfaces (`gg acp`, TUI, Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`) and UI theme tokens + CMP primitives / desktop / web-remote.
+10. ~~Context/compaction policy + pinned global rules (PRD-MOD-003)~~ — done (`d13b966`); interactive Ask prompt and `/compact` still deferred.
+11. Agent governance remaining: spend circuit breakers (PRD-OSS-005), then remaining CLI surfaces (`gg acp`, TUI, Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`) and UI theme tokens + CMP primitives / desktop / web-remote.
