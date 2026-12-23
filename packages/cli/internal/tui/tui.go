@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -116,17 +117,19 @@ type InitialPromptMsg struct{ Text string }
 
 // Options configures the TUI session.
 type Options struct {
-	Cwd            string
-	Store          *daemon.Store
-	Registry       *daemon.ModelRegistry
-	RunTurn        func(ctx context.Context, in daemon.TurnInput) (daemon.TurnResult, error)
-	Control        *Control
-	Model          string
-	Mode           string
-	ConversationID string
-	InitialPrompt  string
-	AltScreen      bool
-	SetMode        func(mode string)
+	Cwd             string
+	Store           *daemon.Store
+	Registry        *daemon.ModelRegistry
+	RunTurn         func(ctx context.Context, in daemon.TurnInput) (daemon.TurnResult, error)
+	Control         *Control
+	Model           string
+	Mode            string
+	ConversationID  string
+	InitialPrompt   string
+	AltScreen       bool
+	SetMode         func(mode string)
+	ListCheckpoints func() ([]daemon.Checkpoint, error)
+	Rewind          func(ctx context.Context, checkpointID, mode string) (string, error)
 }
 
 type Model struct {
@@ -149,6 +152,15 @@ type Model struct {
 	trajectory     bool
 	quitting       bool
 	planRestore    string
+	pickerKind     string
+	pickerItems    []string
+	pickerLabels   []string
+	pickedCheck    string
+}
+
+type rewindDoneMsg struct {
+	text string
+	err  error
 }
 
 func NewModel(opts Options) Model {
@@ -198,6 +210,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case InitialPromptMsg:
 		return m.submit(msg.Text)
+	case rewindDoneMsg:
+		m.busy = false
+		m.lines = nil
+		m.loadTranscript()
+		if msg.err != nil {
+			m.lines = append(m.lines, "error: "+msg.err.Error())
+		} else if msg.text != "" {
+			m.lines = append(m.lines, msg.text)
+		}
+		return m, nil
 	case EventMsg:
 		m.handleEvent(msg.Event)
 		return m, nil
@@ -305,6 +327,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			p.Reply <- daemon.CompactionDecision{Action: daemon.CompactionActionContinue}
 		}
 		return m, nil
+	}
+	if m.pickerKind != "" {
+		return m.handlePickerKey(msg)
 	}
 	if m.viewMode == "agentview" {
 		switch key {
@@ -443,6 +468,21 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 				m.lines = append(m.lines, "— new conversation —")
 				return m, nil
 			case "model":
+				if len(args) == 0 && m.opts.Registry != nil {
+					cfg, err := m.opts.Registry.Load()
+					if err != nil {
+						m.lines = append(m.lines, "error: "+err.Error())
+						return m, nil
+					}
+					items := []string{"auto"}
+					labels := []string{"auto (Auto router)"}
+					for _, p := range cfg.Models {
+						items = append(items, p.ID)
+						labels = append(labels, p.ID)
+					}
+					m.startPicker("model", "Select session model:", items, labels)
+					return m, nil
+				}
 				if len(args) == 1 && args[0] != "router" && m.opts.Registry != nil {
 					if _, err := m.opts.Registry.Get(args[0]); err != nil {
 						m.lines = append(m.lines, "error: "+err.Error())
@@ -453,6 +493,24 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 			case "resume":
+				if len(args) == 0 && m.opts.Store != nil {
+					out, err := m.opts.Store.ListConversations(daemon.ListConversationsInput{PageSize: 20})
+					if err != nil {
+						m.lines = append(m.lines, "error: "+err.Error())
+						return m, nil
+					}
+					if len(out.Conversations) == 0 {
+						m.lines = append(m.lines, "No conversations to resume.")
+						return m, nil
+					}
+					items, labels := make([]string, len(out.Conversations)), make([]string, len(out.Conversations))
+					for i, c := range out.Conversations {
+						items[i] = c.ID
+						labels[i] = c.Title + " (" + c.Model + ")"
+					}
+					m.startPicker("resume", "Resume conversation:", items, labels)
+					return m, nil
+				}
 				if len(args) == 1 {
 					if m.opts.Store != nil {
 						if c, err := m.opts.Store.GetConversation(args[0]); err == nil {
@@ -465,6 +523,28 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 							return m, nil
 						}
 					}
+				}
+			case "rewind":
+				if len(args) == 0 && m.opts.ListCheckpoints != nil {
+					cps, err := m.opts.ListCheckpoints()
+					if err != nil {
+						m.lines = append(m.lines, "error: "+err.Error())
+						return m, nil
+					}
+					if len(cps) == 0 {
+						m.lines = append(m.lines, "No checkpoints available.")
+						return m, nil
+					}
+					if len(cps) > 15 {
+						cps = cps[:15]
+					}
+					items, labels := make([]string, len(cps)), make([]string, len(cps))
+					for i, cp := range cps {
+						items[i] = cp.ID
+						labels[i] = fmt.Sprintf("%s  turn=%d  %s", cp.ID, cp.TurnIndex, cp.CreatedAt.Format(time.RFC3339))
+					}
+					m.startPicker("rewind", "Select checkpoint:", items, labels)
+					return m, nil
 				}
 			case "plan":
 				if len(args) == 0 {
@@ -629,4 +709,82 @@ func Run(opts Options) error {
 	}
 	_, err := prog.Run()
 	return err
+}
+
+func (m *Model) startPicker(kind, prompt string, items, labels []string) {
+	m.pickerKind = kind
+	m.pickerItems = items
+	m.pickerLabels = labels
+	m.input = ""
+	m.lines = append(m.lines, "— "+prompt+" —")
+	for i, lbl := range labels {
+		m.lines = append(m.lines, fmt.Sprintf("  [%d] %s", i+1, lbl))
+	}
+	m.lines = append(m.lines, "  Enter number or Esc to cancel.")
+}
+
+func (m Model) handlePickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEsc:
+		m.pickerKind = ""
+		m.input = ""
+		m.lines = append(m.lines, "— cancelled —")
+	case tea.KeyBackspace:
+		if m.input != "" {
+			r := []rune(m.input)
+			m.input = string(r[:len(r)-1])
+		}
+	case tea.KeyRunes:
+		m.input += string(msg.Runes)
+	case tea.KeySpace:
+		m.input += " "
+	case tea.KeyEnter:
+		n, err := strconv.Atoi(strings.TrimSpace(m.input))
+		if err != nil || n < 1 || n > len(m.pickerItems) {
+			m.lines = append(m.lines, fmt.Sprintf("invalid selection (1-%d)", len(m.pickerItems)))
+			m.input = ""
+			return m, nil
+		}
+		sel := m.pickerItems[n-1]
+		kind := m.pickerKind
+		m.pickerKind = ""
+		m.input = ""
+		switch kind {
+		case "model":
+			m.model = sel
+			m.lines = append(m.lines, "— session model: "+m.model+" —")
+		case "resume":
+			if m.opts.Store != nil {
+				if _, err := m.opts.Store.GetConversation(sel); err == nil {
+					m.convID = sel
+					m.lines = nil
+					m.loadTranscript()
+				}
+			}
+		case "rewind":
+			if m.opts.Rewind == nil {
+				m.lines = append(m.lines, "error: rewind not available")
+				return m, nil
+			}
+			m.pickedCheck = sel
+			modes := []string{"code_and_chat", "code_only", "chat_only", "summarize_tail", "summarize_prefix"}
+			labels := []string{
+				"1. Restore code & conversation", "2. Restore code only", "3. Restore conversation only",
+				"4. Summarize from here to latest", "5. Summarize start up to here",
+			}
+			m.startPicker("rewind-action", "Select rewind mode:", modes, labels)
+		case "rewind-action":
+			if m.opts.Rewind == nil {
+				return m, nil
+			}
+			id, mode := m.pickedCheck, sel
+			rewind := m.opts.Rewind
+			m.busy = true
+			return m, func() tea.Msg {
+				res, err := rewind(context.Background(), id, mode)
+				return rewindDoneMsg{text: res, err: err}
+			}
+		}
+	}
+	return m, nil
 }

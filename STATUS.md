@@ -131,7 +131,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | :--- | :--- | :--- |
 | `gg acp` | Done | JSON-RPC 2.0 stdio: `initialize`, `session/new`, `session/load`, `session/fork`, `session/prompt`, `session/cancel`, `session/request_permission`, `session/update` notifications (tool calls/chunks), usage+cost metadata; tests with fake provider. MCP servers + token-level stream updates deferred. |
 | `gg agents` (`agent`) | To do | Not started. |
-| `gg agentview` | On it | In-TUI Agent View overlay (`Alt+[`/`Alt+]`, list conversations, Enter switch) exists; standalone `gg agentview [--needs-you] [search]` command pending. |
+| `gg agentview` | On it | Headless `gg agentview [search] [--needs-you] [--json]` lists conversations (needs-you = last transcript entry is user); TUI overlay toggle (`Alt+[`/`Alt+]`) exists. Full-screen live daemon attachment pending. |
 | `gg blame` | Done | `gg blame <file> [--lines L1-L2] [--json]` queries provenance + `refs/notes/gandhi-blame`, maps shifted/duplicate hunks via normalized hashes + `git blame --porcelain -w -C` orig-line tie-break; extra `--sync-notes <commit>` writes notes when `agentBlame.gitNotes=true`. |
 | `gg changelog` | To do | Not started. |
 | `gg checkpoints` | Done | `list`, `diff <id>`, `restore <id> [--code-only\|--chat-only]`, `gc`, `--json`. |
@@ -169,10 +169,10 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `--add-dir` | Done | Repeatable existing-directory mounts added to the permission/tool workspace boundary (relative file rules match inside roots; `run_command` cwd allowed in roots). `shortcut:` OS sandbox does not bind extra roots yet. |
 | `-c`, `--continue` | Done | Resumes most recent conversation; mutually exclusive with `--conversation`. |
 | `--conversation` | Done | Continue by ID. |
-| `-i`, `--prompt-interactive` | Done | Launches the interactive Bubble Tea TUI with the initial prompt (mutually exclusive with `-p`); `--mode`/`--model`/`-c`/`--conversation` apply. |
+| `-i`, `--prompt-interactive` | Done | Launches the interactive Bubble Tea TUI with the initial prompt (mutually exclusive with `-p`); `--mode`/`--model`/`-c`/`--conversation`/`--alt-screen` apply; TUI has `/model`, `/resume`, and 5-mode `/rewind` pickers. |
 | `-p`, `--print`, `--prompt` | Done | Headless single prompt. |
 | `--output-format` | Done | `text`, `json`, and `stream-json` (NDJSON `system/init` + `result` events emitted after the turn; `shortcut:` no token-level streaming). |
-| `--input-format` | On it | `text` and `json` (`{"prompt":...,"model"?,"conversationId"?}` on stdin) supported; `stream-json` still rejected. |
+| `--input-format` | Done | `text`, `json` (`{"prompt","model"?,"conversationId"?}`), and `stream-json` (NDJSON `user`/`prompt` messages) on stdin; bad lines exit 2. |
 | `--json-schema` | Done | Inline schema prompts for JSON-only reply and validates it (`type`, `enum`, `const`, `required`, `properties`, `additionalProperties:false`, `items`, numeric/length bounds; `shortcut:` common subset, no `$ref`/`oneOf`). Mismatch exits 1, bad schema exits 2. |
 | `--print-timeout` | Done | Whole-turn timeout. |
 | `--disable-slash-commands` | Done | Disables the rope slash dispatcher; leading `/` prompts passed literally to the model. |
@@ -223,7 +223,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/config` (`/settings`) | To do | Settings file is read-only today. |
 | `/context` | Done | Headless `/context [size]` shows/sets conversation ceiling (`k`/`m` suffixes) via store; TUI popover pending. |
 | `/copy` | To do | |
-| `/cost` (`/usage`) | On it | Headless `/cost` forwards to `gg cost --json/...`; `/cost cap <$>` / `reset-cap` and UI popover pending. |
+| `/cost` (`/usage`) | Done | `/cost` forwards to `gg cost`; `/cost cap <$>` / `/cost reset-cap` update global `spendCaps.perSessionUsd` atomically preserving settings; UI popover pending (UI section). |
 | `/customizations` | To do | |
 | `/detach` | To do | |
 | `/diff` | Done | Headless `/diff [--stat]` prints working-tree diff (git); TUI inspector pending. |
@@ -246,7 +246,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/migrate-workflows` | To do | |
 | `/model` | On it | Headless `/model` lists models/router and validates an id; interactive picker and single-turn override pending. |
 | `/open` | To do | |
-| `/permissions` | On it | Headless `/permissions` lists rule files/rules across scopes (read-only); interactive rule editor pending. |
+| `/permissions` | On it | `/permissions` lists rule files/rules across scopes; `/permissions allow|ask|deny <rule>` and `remove <rule>` edit global settings (preserving unrelated keys). Project/shared scoped editing pending. |
 | `/plan` | On it | Headless `/plan <task>` runs a read-only plan-mode turn; Implementation Plan artifact + Proceed gate UI pending (PRD-CAP-008). |
 | `/plugin` (`/plugins`) | To do | |
 | `/projects` | To do | |
@@ -254,7 +254,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `/rename` | Done | Headless `/rename <title>` renames current/latest conversation and locks title. |
 | `/resume` (`/switch`, `/conversation`) | On it | Headless `/resume` lists conversations; interactive picker (Ctrl+F/F2/F4) pending A7.3. |
 | `/review` (`/code-review`) | On it | Slash bridge forwards to review engine headless (`--branch`, `--stack`, `--fix`, path, `--json`); PR# target and TUI/UI cards pending. |
-| `/rewind` (`/undo`, `/checkpoint`) | On it | Headless `/rewind [id]` lists checkpoints or restores code/chat via `gg checkpoints`; interactive 5-mode picker + summarize flags pending. |
+| `/rewind` (`/undo`, `/checkpoint`) | Done | TUI `/rewind` opens checkpoint picker then 5-mode picker (restore code/chat, summarize tail/prefix via summarizer); headless `/rewind [id]` lists/restores code/chat; checkpoint summarize modes now record usage in ledger. |
 | `/run-workflow` | To do | |
 | `/schedule` | To do | |
 | `/security-review` (`/sec-review`) | On it | Slash bridge forwards to security-review engine headless with scope footer, `--branch`/`--stack`/`--fix`; PR# target and TUI/UI cards pending. |
@@ -305,7 +305,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | Area | Status |
 | :--- | :--- |
 | §6.1 Desktop & Remote Control Web Client shortcuts | To do |
-| §6.2 CLI TUI keybindings (`keybindings.json`) | On it | Core TUI keys implemented (Enter, Backspace, Up/Down history, Ctrl+D exit, Ctrl+C cancel, Esc clear, Shift+Tab mode cycle, Ctrl+O trajectory, Alt+[ Agent View, approval y/n/A, rewind/compaction keys); `keybindings.json` loading pending. |
+| §6.2 CLI TUI keybindings (`keybindings.json`) | On it | Core TUI keys implemented (Enter, Backspace, Up/Down history, Ctrl+D exit, Ctrl+C cancel, Esc, Shift+Tab mode cycle, Ctrl+O trajectory, Alt+[ Agent View, approvals y/n/A, rewind/compaction pickers); `keybindings.json` loading pending. |
 
 ### 3.9 Agent Subsystems (FSD §7)
 
@@ -466,7 +466,8 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 **A1** (`2888477`), **A2** (`ef09f97`), **A3** (`e043bc2`, `ab97962`), **A4** (`10a0ba2`, `367fd44`, `b9bc442`) and **A5** committed (`33b41f5`, `1c42abd`) and **A6 (backend complete, committed):** review/security-review engine + finding schema + `gg review` / `gg security-review` headless commands done. **Next / still skipped**:
 * A6 backend done (committed `8fb3434`, `6962b39`) incl. `--fix` and `--stack`; remaining: PR# target, slash `/review` & `/security-review` (A7), UI report cards/gutter annotations, review cost ledger; A5 non-backend `/blame` slash + `MNU-27` + review-pane auto notes.
 * **A7 (in progress, working tree):** A7.1 slash runtime, A7.2 agent events, A7.3 Bubble Tea TUI (inline; chat/tool trajectory, approvals y/n/A, compaction ask choices, 5-mode? rewind list/restore, mode cycle, history, Agent View overlay, `/` commands), A7.4 `gg acp` stdio server, and A7.5 partial (review usage in ledger, `gg checkpoints` honors `checkpoints` settings, `--input-format json`, `gg help <subcommand>`) done.
-* **A7 remaining / skipped:** interactive 5-mode rewind picker + summarize flags, full-screen slash pickers (`/resume` Ctrl+F/F2/F4, `/model`, `/permissions` editor), `keybindings.json`, alt-screen toggle wiring (`altScreenMode`), standalone `gg agentview [--needs-you] [search]`, `--server` attach, sandbox 403 marker, `gg local pull`/`serve` + RAM/VRAM badges, `--input-format stream-json`, reserved settings-key enforcement, checkpoint summarize ledger usage, A7.6 full CLI MVP gate (headless live run passed; TUI/ACP verified by tests only).
+* **A7 done since:** TUI `/model` `/resume` `/rewind` pickers (5-mode rewind + summarize via ChatSummarizer), `--alt-screen` flag, `/cost cap|reset-cap`, `/permissions allow|ask|deny|remove`, `--input-format stream-json`, `gg agentview [search] [--needs-you] [--json]`, checkpoint summarize ledger usage; live NeuralWatt `gg acp` session + `gg agentview` verified.
+* **Still open / deferred in A7:** `keybindings.json` loading, `altScreenMode` settings key wiring, `/resume` Ctrl+F/F2/F4 & `/model <id> [prompt]` single-turn override, project/shared permission editing, full-screen live `gg agentview` attachment, `--server` attach (needs daemon turn endpoint), sandbox 403 marker, `gg local pull`/`serve` + RAM/VRAM badges, reserved settings-key enforcement (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`), A7.6 interactive TUI PTY gate (TUI covered by model tests; headless + ACP live run passed).
 * A4 cleanup still open (items below).
 * `gg server` attachment (`--server` flag); sandbox 403 marker blocking local-API calls from inside the terminal sandbox.
 * Requires non-Windows hosts/real environments: live macOS Seatbelt + Linux bubblewrap verification, real OS keyring integration test (fake only today).

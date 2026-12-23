@@ -474,7 +474,7 @@ func (e *CheckpointEngine) buildTailSummary(ctx context.Context, cp Checkpoint, 
 		return nil, "", fmt.Errorf("%w: nothing to summarize from this checkpoint", ErrInvalidInput)
 	}
 	tail := entries[m:]
-	summary, err := summarizer.Summarize(ctx, tail)
+	summary, err := e.summarizeForRewind(ctx, cp, tail, summarizer)
 	if err != nil {
 		return nil, "", err
 	}
@@ -499,7 +499,7 @@ func (e *CheckpointEngine) buildPrefixSummary(ctx context.Context, cp Checkpoint
 		return nil, "", fmt.Errorf("%w: message index %d out of range (transcript has %d entries)", ErrInvalidInput, m, len(entries))
 	}
 	head := entries[:m]
-	summary, err := summarizer.Summarize(ctx, head)
+	summary, err := e.summarizeForRewind(ctx, cp, head, summarizer)
 	if err != nil {
 		return nil, "", err
 	}
@@ -521,6 +521,25 @@ func (e *CheckpointEngine) buildPrefixSummary(ctx context.Context, cp Checkpoint
 		out = append(out, entry)
 	}
 	return out, summary, nil
+}
+
+func (e *CheckpointEngine) summarizeForRewind(ctx context.Context, cp Checkpoint, entries []TranscriptEntry, summarizer TurnSummarizer) (string, error) {
+	if us, ok := summarizer.(interface {
+		SummarizeWithUsage(context.Context, []TranscriptEntry) (SummaryResult, error)
+	}); ok {
+		sr, err := us.SummarizeWithUsage(ctx, entries)
+		if err != nil {
+			return "", err
+		}
+		if _, err := e.store.RecordUsage(RecordUsageInput{
+			ConversationID: cp.ConversationID, Provider: sr.Provider, Model: sr.ModelID,
+			Usage: sr.Usage, Pricing: sr.Pricing, ReportedCostUSD: sr.ReportedCostUSD,
+		}); err != nil {
+			return "", err
+		}
+		return sr.Text, nil
+	}
+	return summarizer.Summarize(ctx, entries)
 }
 
 func validateSummaryText(summary string) error {

@@ -663,6 +663,27 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Remaining A7 (tracked in STATUS):** 5-mode rewind picker + summarize flags, full-screen pickers (`/resume`, `/model`, `/permissions` editor), `keybindings.json`, alt-screen setting wiring, standalone `gg agentview`, `--server` attach, sandbox 403 marker, `gg local pull`/`serve` + VRAM badges, `--input-format stream-json`, reserved settings-key enforcement, checkpoint summarize ledger usage, A7.6 full CLI MVP gate.
 
+### A7 remainder — Pickers, Cap/Permission Slash Editing, Agent View, Stream-JSON Input, Checkpoint Ledger (2026-12-23, working tree)
+
+**Shipped:**
+* `packages/cli/internal/tui/tui.go` — `/model` and `/resume` numbered pickers; `/rewind` checkpoint picker → 5-mode picker (`code_and_chat`, `code_only`, `chat_only`, `summarize_tail`, `summarize_prefix`) through `Options.ListCheckpoints`/`Rewind` callbacks (agentcmd builds them with `CheckpointEngine` + `ChatSummarizer` for summarize modes); `--alt-screen` flag wired from `gg -i`.
+* `packages/cli/internal/slashcmd/slash.go` — `/cost cap <usd>` / `/cost reset-cap` write `spendCaps.perSessionUsd` atomically (0600 temp+rename, preserving unrelated settings); `/permissions allow|ask|deny <rule>` / `remove <rule>` edit global `permissions` arrays (rules joined across spaces, deduped, validated, preserving keys); listing/read-only manager retained.
+* `packages/daemon/checkpoints.go` — `summarizeForRewind` records usage/cost in the ledger when the summarizer implements `SummarizeWithUsage` (ModelSummarizer/ChatSummarizer), covering rewind summarize tail/prefix.
+* `packages/cli/cmd/gg/main.go` + `packages/cli/internal/agentviewcmd` — `gg agentview [search] [--needs-you] [--json]` lists conversations from the store; `--needs-you` = last transcript entry role user; text/JSON; wired into main/help.
+* `packages/cli/internal/agentcmd/agent.go` — `--input-format stream-json` reads NDJSON `user`/`prompt` messages (joins texts), optional model/conversationId; rejects `-i`; usage text updated.
+* Tests: `tui` picker/rewind test; `slashcmd` cap/reset + permission add/remove preserve settings; `agentviewcmd` list/needs-you/search/JSON/errors; `agentcmd` stream-json input/bad lines/empty; `daemon` checkpoint summarize ledger test.
+* Live NeuralWatt: `gg acp` initialize → session/new → prompt (`end_turn`, cost nonzero) → EOF exit 0; `gg agentview --json` found the ACP session; built `gg help review` / `acp --help` verified earlier.
+
+**Design decisions & shortcuts:**
+* TUI pickers are numbered-input loops (not full-screen list widgets); `keybindings.json` schema/loading and `altScreenMode` settings key remain unwired (`--alt-screen` flag only).
+* Slash settings writes are atomic temp+rename; no cross-process lock (`shortcut:` last-writer-wins like trust/checkpoint settings).
+* `gg agentview` is a headless list; full-screen attached view deferred.
+* Checkpoint summarize ledger entries use the checkpoint's conversation ID and summarizer profile pricing; `summarize_tail/prefix` only record when the summarizer exposes usage.
+
+**Still deferred (documented in STATUS):** `--server` attach, sandbox 403 marker, `gg local pull`/`serve` + RAM/VRAM fit badges, reserved settings-key enforcement (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`), `keybindings.json`, `altScreenMode` key, Ctrl+F/F2/F4 resume shortcuts, `/model <id> [prompt]` single-turn override, project/shared permission editing, full-screen `gg agentview` attachment, interactive TUI PTY gate.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `tui`, `acpcmd`, `slashcmd`, `agentcmd`, `agentviewcmd`.
+
 ---
 
 ## Final Verification Snapshot & Handoff (2026-12-23)
@@ -708,7 +729,7 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 14. ~~**A4:** daemon/security gaps~~ — partial committed (`10a0ba2`, `367fd44`, `b9bc442`); remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders.
 15. ~~**A5:** Agent Blame provenance backend~~ — complete (`33b41f5`, `1c42abd`); remaining non-backend `/blame` slash (A7), UI popover + auto notes on commit.
 16. ~~**A6:** `/review` & `/security-review` backend~~ — done (`8fb3434`, `6962b39`): engine, finding schema, uncommitted/path/`--branch`/`--stack`, permission-gated `--fix`, CLI text/JSON, security scope footer. Remaining — PR target, slash/UI rendering, review cost ledger.
-17. **A7 (in progress, working tree):** A7.1 slash runtime, A7.2 events, A7.3 Bubble Tea TUI core, A7.4 `gg acp`, A7.5 partial (review ledger, checkpoints settings, JSON input, help forwarding). Remaining — full TUI pickers/alt-screen/keybindings, standalone `agentview`, `--server` attach, sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, stream-json input, reserved keys, checkpoint summarize ledger, A7.6 gate.
+17. **A7 (substantially complete, working tree):** slash runtime, events, Bubble Tea TUI + pickers + 5-mode rewind, `gg acp`, `gg agentview`, review/checkpoint ledger usage, JSON + stream-json input, help forwarding, slash cap/permission editing. Still deferred — `keybindings.json`/altScreenMode key, `--server` attach, sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, reserved settings-key enforcement, full-screen agent view, interactive TUI PTY gate.
 18. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
 19. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/acpcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/agentcmd"
+	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/agentviewcmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/blamecmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/checkpointscmd"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/cli/internal/conversationscmd"
@@ -59,6 +60,8 @@ func main() {
 			os.Exit(1)
 		}
 		os.Exit(blamecmd.Run(args[1:], wd, os.Stdin, os.Stdout, os.Stderr))
+	case args[0] == "agentview":
+		os.Exit(agentviewcmd.Run(args[1:], os.Stdin, os.Stdout, os.Stderr))
 	case args[0] == "local":
 		os.Exit(localcmd.Run(args[1:], os.Stdout, os.Stderr))
 	case args[0] == "acp":
@@ -106,6 +109,7 @@ Usage:
   gg cost [--session <id> | --today | --month] [--json]      (alias: usage)
   gg checkpoints <list | diff <id> | restore <id> [--code-only|--chat-only] | gc>
   gg conversations <list | clean | compact>
+  gg agentview [search] [--needs-you] [--json]
   gg blame <file> [--lines L1-L2] [--json]
   gg review | gg security-review [path] [--branch <base>] [--model <id>] [--json]
   gg local <status | discover> [--json]
@@ -135,6 +139,8 @@ func helpSubcommand(sub string) int {
 		return servercmd.Run([]string{"help"}, os.Stdin, os.Stdout, os.Stderr)
 	case "local":
 		return localcmd.Run([]string{"help"}, os.Stdout, os.Stderr)
+	case "agentview":
+		return agentviewcmd.Run([]string{"--help"}, os.Stdin, os.Stdout, os.Stderr)
 	case "blame":
 		return blamecmd.Run([]string{"--help"}, getwd(), os.Stdin, os.Stdout, os.Stderr)
 	case "review":

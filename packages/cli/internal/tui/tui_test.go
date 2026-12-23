@@ -249,3 +249,84 @@ func TestTUIApprovalsCompactionAndAgentView(t *testing.T) {
 		t.Fatalf("switched conv=%q a=%q", m.convID, c1.ID)
 	}
 }
+
+func TestTUIPickersAndRewind(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	store, err := daemon.OpenStore(daemon.StoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	conv, _ := store.CreateConversation(daemon.CreateConversationInput{Title: "Pick me", Model: "auto"})
+	reg, _ := daemon.OpenModelRegistry(daemon.ModelRegistryOptions{})
+	if _, err := reg.Upsert(daemon.ModelProfile{ID: "openai/test", Label: "T", ProviderAdapter: "openai", VaultKeyID: "11111111-1111-4111-8111-111111111111", ModelSlug: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	rewound := ""
+	m := NewModel(Options{
+		Cwd: t.TempDir(), Store: store, Registry: reg, Control: NewControl("default"),
+		ListCheckpoints: func() ([]daemon.Checkpoint, error) {
+			return []daemon.Checkpoint{{ID: "cp-1", TurnIndex: 2, CreatedAt: time.Now()}}, nil
+		},
+		Rewind: func(_ context.Context, id, mode string) (string, error) {
+			rewound = id + ":" + mode
+			return "Rewind complete", nil
+		},
+	})
+	// /model picker
+	m = typeText(m, "/model")
+	m, _ = pressKey(m, tea.KeyEnter)
+	if m.pickerKind != "model" || !strings.Contains(m.View(), "[1] auto (Auto router)") || !strings.Contains(m.View(), "[2] openai/test") {
+		t.Fatalf("model picker kind=%q view=%q", m.pickerKind, m.View())
+	}
+	m = typeText(m, "2")
+	m, _ = pressKey(m, tea.KeyEnter)
+	if m.model != "openai/test" || m.pickerKind != "" {
+		t.Fatalf("model=%q picker=%q", m.model, m.pickerKind)
+	}
+	// /resume picker
+	m = typeText(m, "/resume")
+	m, _ = pressKey(m, tea.KeyEnter)
+	if m.pickerKind != "resume" || !strings.Contains(m.View(), "Pick me") {
+		t.Fatalf("resume picker kind=%q view=%q", m.pickerKind, m.View())
+	}
+	m = typeText(m, "1")
+	m, _ = pressKey(m, tea.KeyEnter)
+	if m.convID != conv.ID {
+		t.Fatalf("resumed conv=%q", m.convID)
+	}
+	// /rewind picker: select checkpoint then summarize_tail.
+	m = typeText(m, "/rewind")
+	m, _ = pressKey(m, tea.KeyEnter)
+	if m.pickerKind != "rewind" || !strings.Contains(m.View(), "cp-1") {
+		t.Fatalf("rewind picker kind=%q view=%q", m.pickerKind, m.View())
+	}
+	m = typeText(m, "1")
+	m, _ = pressKey(m, tea.KeyEnter)
+	if m.pickerKind != "rewind-action" || !strings.Contains(m.View(), "Summarize from here to latest") {
+		t.Fatalf("rewind action kind=%q view=%q", m.pickerKind, m.View())
+	}
+	m = typeText(m, "4")
+	m, cmd := pressKey(m, tea.KeyEnter)
+	if cmd == nil || !m.busy {
+		t.Fatal("expected rewind cmd")
+	}
+	m, _ = apply(m, cmd())
+	if m.busy || rewound != "cp-1:summarize_tail" || !strings.Contains(m.View(), "Rewind complete") {
+		t.Fatalf("rewound=%q busy=%v view=%q", rewound, m.busy, m.View())
+	}
+	// Invalid picker number and Esc cancel.
+	m = typeText(m, "/model")
+	m, _ = pressKey(m, tea.KeyEnter)
+	m = typeText(m, "9")
+	m, _ = pressKey(m, tea.KeyEnter)
+	if m.pickerKind != "model" || !strings.Contains(m.View(), "invalid selection") {
+		t.Fatalf("invalid selection view=%q", m.View())
+	}
+	m, _ = pressKey(m, tea.KeyEsc)
+	if m.pickerKind != "" {
+		t.Fatalf("esc picker=%q", m.pickerKind)
+	}
+}

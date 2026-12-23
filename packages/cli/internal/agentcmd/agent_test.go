@@ -367,7 +367,7 @@ func TestHeadlessTimeoutOfflineAndArgErrors(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"input stream-json", []string{"-p", "hi", "--input-format", "stream-json"}, "not implemented"},
+		{"bad input format", []string{"-p", "hi", "--input-format", "xml"}, "invalid --input-format"},
 		{"server attach", []string{"-p", "hi", "--server"}, "not implemented"},
 		{"server conflict", []string{"-p", "hi", "--server", "--no-server"}, "mutually exclusive"},
 		{"bad agent name", []string{"-p", "hi", "--agent", "../evil"}, "invalid --agent"},
@@ -1043,5 +1043,25 @@ func TestHeadlessInputFormatJSON(t *testing.T) {
 	code = Run([]string{"--input-format", "json", "--model", "openai/test-model"}, env.ws, strings.NewReader(`not json`), &out, &errBuf)
 	if code != 2 || !strings.Contains(errBuf.String(), "invalid --input-format json") {
 		t.Fatalf("bad json input exit=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestHeadlessInputStreamJSON(t *testing.T) {
+	env := setupHeadless(t)
+	var out, errBuf bytes.Buffer
+	stdin := strings.NewReader("{\"type\":\"user\",\"text\":\"hello json\"}\n")
+	code := Run([]string{"--input-format", "stream-json", "--model", "openai/test-model"}, env.ws, stdin, &out, &errBuf)
+	if code != 0 || out.String() != "hello json\n" {
+		t.Fatalf("stream-json input exit=%d out=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"--input-format", "stream-json", "--model", "openai/test-model"}, env.ws, strings.NewReader("{bad\n"), &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "invalid --input-format stream-json") {
+		t.Fatalf("bad stream-json exit=%d stderr=%q", code, errBuf.String())
+	}
+	code = Run([]string{"--input-format", "stream-json", "--model", "openai/test-model"}, env.ws, strings.NewReader(""), &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "requires at least one") {
+		t.Fatalf("empty stream-json exit=%d stderr=%q", code, errBuf.String())
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
 )
 
 func runRealGit(t *testing.T, ws string, args ...string) string {
@@ -645,5 +647,32 @@ func TestCheckpointDoesNotFollowLinks(t *testing.T) {
 	}
 	if readWorkspaceFile(t, outside2, "f.txt") != "EXTERNAL" || readWorkspaceFile(t, outside2, "extra.txt") != "EXTRA" {
 		t.Fatal("refused restore modified outside files")
+	}
+}
+
+type usageSummarizer struct {
+	fakeSummarizer
+	usage vault.Usage
+}
+
+func (u *usageSummarizer) SummarizeWithUsage(ctx context.Context, entries []TranscriptEntry) (SummaryResult, error) {
+	text, err := u.Summarize(ctx, entries)
+	if err != nil {
+		return SummaryResult{}, err
+	}
+	return SummaryResult{Text: text, Usage: u.usage, Provider: "openai", ModelID: "openai/sum", Pricing: PricingPer1M{Input: 1000}}, nil
+}
+
+func TestCheckpointSummarizeRecordsLedgerUsage(t *testing.T) {
+	_, store, eng, conv, cp := setupRewindScenario(t)
+	u := &usageSummarizer{usage: vault.Usage{InputTokens: 1000, OutputTokens: 10}}
+	u.fakeSummarizer = fakeSummarizer{text: "usage summary"}
+	if _, err := eng.Rewind(context.Background(), cp.ID, RewindSummarizeTail, u); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := store.ListLedgerEntries(conv.ID)
+	if err != nil || len(entries) != 1 || entries[0].Provider != "openai" || entries[0].Model != "openai/sum" ||
+		entries[0].InputTokens != 1000 || entries[0].OutputTokens != 10 || entries[0].CostUSD != 1 {
+		t.Fatalf("checkpoint summary ledger = %+v err=%v", entries, err)
 	}
 }

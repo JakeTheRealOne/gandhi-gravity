@@ -195,3 +195,54 @@ func TestSlashPermissionsAndDiff(t *testing.T) {
 		t.Fatalf("rewind json invalid: %q", out)
 	}
 }
+
+func TestSlashPermissionsEditAndCostCap(t *testing.T) {
+	env, _ := setupSlash(t)
+	cliDir := filepath.Join(os.Getenv("HOME"), ".gandhi-gravity", "cli")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(cliDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"trustedWorkspaces":["/x"],"permissions":{"allow":["command(echo old)"]},"spendCaps":{"dailyUsd":5}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := runSlash(t, env, "/permissions allow command(echo new)"); code != 0 || !strings.Contains(out, "Global rule allow(command(echo new))") {
+		t.Fatalf("perm add code=%d out=%q", code, out)
+	}
+	if code, out, _ := runSlash(t, env, "/permissions remove command(echo old)"); code != 0 || !strings.Contains(out, "Removed global rule") {
+		t.Fatalf("perm remove code=%d out=%q", code, out)
+	}
+	if code, _, _ := runSlash(t, env, "/permissions remove nope"); code != 1 {
+		t.Fatalf("perm remove missing code=%d", code)
+	}
+	if code, out, _ := runSlash(t, env, "/cost cap 2.50"); code != 0 || !strings.Contains(out, "$2.50") {
+		t.Fatalf("cost cap code=%d out=%q", code, out)
+	}
+	if code, _, _ := runSlash(t, env, "/cost cap -1"); code != 2 {
+		t.Fatalf("cost cap bad code=%d", code)
+	}
+	if code, out, _ := runSlash(t, env, "/cost reset-cap"); code != 0 || !strings.Contains(out, "reset") {
+		t.Fatalf("cost reset code=%d out=%q", code, out)
+	}
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		TrustedWorkspaces []string `json:"trustedWorkspaces"`
+		Permissions       struct {
+			Allow []string `json:"allow"`
+		} `json:"permissions"`
+		SpendCaps struct {
+			DailyUSD      float64 `json:"dailyUsd"`
+			PerSessionUSD float64 `json:"perSessionUsd"`
+		} `json:"spendCaps"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("settings invalid: %v: %s", err, raw)
+	}
+	if len(doc.TrustedWorkspaces) != 1 || len(doc.Permissions.Allow) != 1 || doc.Permissions.Allow[0] != "command(echo new)" ||
+		doc.SpendCaps.DailyUSD != 5 || doc.SpendCaps.PerSessionUSD != 0 {
+		t.Fatalf("settings after edits = %s", raw)
+	}
+}

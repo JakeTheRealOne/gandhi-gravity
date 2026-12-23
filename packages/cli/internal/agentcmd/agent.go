@@ -28,11 +28,12 @@ const usageText = `Usage: gg -p <prompt> [flags]
 
   -p, --print, --prompt <text>    Run a single prompt non-interactively (headless).
   -i, --prompt-interactive <text> Run the prompt in the interactive TUI and keep it open.
+  --alt-screen                    Use the alternate terminal screen in the TUI.
   --model <id>                    Model profile ID from models.json, or "auto" (default).
   -c, --continue                  Resume the most recent conversation in the local store.
   --conversation <id>             Continue an existing conversation by ID.
   --output-format <fmt>           text (default), json, or stream-json (NDJSON events after the turn).
-  --input-format <fmt>            text (default) or json ({"prompt":...,"model"?,"conversationId"?} on stdin).
+  --input-format <fmt>            text (default), json, or stream-json (NDJSON user/prompt messages on stdin).
   --print-timeout <duration>      Timeout for the whole turn (e.g. 30s, 2m; 0 = none).
   --offline                       Block non-local providers (local runtimes only).
   --sandbox                       Confine run_command via Seatbelt / bubblewrap / AppContainer.
@@ -70,7 +71,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	var timeout time.Duration
 	var contextSize int64
 	var thinkingBudget int
-	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv, newProject, serverFlag, noServer bool
+	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv, newProject, serverFlag, noServer, altScreen bool
 	fs.StringVar(&prompt, "p", "", "")
 	fs.StringVar(&prompt, "print", "", "")
 	fs.StringVar(&prompt, "prompt", "", "")
@@ -101,6 +102,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.StringVar(&logFile, "log-file", "", "")
 	fs.BoolVar(&serverFlag, "server", false, "")
 	fs.BoolVar(&noServer, "no-server", false, "")
+	fs.BoolVar(&altScreen, "alt-screen", false, "")
 	fs.BoolVar(&disableSlash, "disable-slash-commands", false, "")
 	fs.BoolVar(&skipPermissions, "dangerously-skip-permissions", false, "")
 
@@ -145,8 +147,56 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			conversation = in.ConversationID
 		}
 	case "stream-json":
-		fmt.Fprintln(stderr, "gg: --input-format stream-json is not implemented yet")
-		return 2
+		if interactiveMode {
+			fmt.Fprintln(stderr, "gg: --input-format stream-json cannot be combined with -i")
+			return 2
+		}
+		reader := bufio.NewReader(stdin)
+		var parts []string
+		for {
+			line, rerr := reader.ReadString('\n')
+			line = strings.TrimSpace(line)
+			if line != "" {
+				var obj struct {
+					Type           string `json:"type"`
+					Text           string `json:"text"`
+					Prompt         string `json:"prompt"`
+					Model          string `json:"model"`
+					ConversationID string `json:"conversationId"`
+				}
+				if err := json.Unmarshal([]byte(line), &obj); err != nil {
+					fmt.Fprintf(stderr, "gg: invalid --input-format stream-json line: %v\n", err)
+					return 2
+				}
+				text := obj.Text
+				if strings.TrimSpace(text) == "" {
+					text = obj.Prompt
+				}
+				if strings.TrimSpace(text) != "" {
+					parts = append(parts, text)
+				}
+				if obj.Model != "" && !setFlags["model"] && strings.TrimSpace(model) == "" {
+					model = obj.Model
+				}
+				if obj.ConversationID != "" && !setFlags["conversation"] && !setFlags["c"] && !setFlags["continue"] && strings.TrimSpace(conversation) == "" {
+					conversation = obj.ConversationID
+				}
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				fmt.Fprintf(stderr, "gg: read --input-format stream-json: %v\n", rerr)
+				return 2
+			}
+		}
+		if strings.TrimSpace(prompt) == "" {
+			prompt = strings.Join(parts, "\n")
+		}
+		if strings.TrimSpace(prompt) == "" {
+			fmt.Fprintln(stderr, "gg: --input-format stream-json requires at least one user/prompt message")
+			return 2
+		}
 	default:
 		fmt.Fprintf(stderr, "gg: invalid --input-format %q (want text or json)\n", inputFormat)
 		return 2
@@ -515,13 +565,44 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			tools.SetPlanOnly(next == "plan")
 			control.SetMode(next)
 		}
+		var listCP func() ([]daemon.Checkpoint, error)
+		var rewindCP func(ctx context.Context, id, rewindMode string) (string, error)
+		if checkpoints != nil {
+			listCP = func() ([]daemon.Checkpoint, error) {
+				return checkpoints.ListCheckpoints(daemon.CheckpointFilter{})
+			}
+			rewindCP = func(ctx context.Context, id, rewindMode string) (string, error) {
+				rm := daemon.RewindMode(rewindMode)
+				var sum daemon.TurnSummarizer
+				if rm == daemon.RewindSummarizeTail || rm == daemon.RewindSummarizePrefix {
+					cfg, err := registry.Load()
+					if err != nil {
+						return "", err
+					}
+					modelID := strings.TrimSpace(compaction.Model)
+					if modelID == "" {
+						modelID = strings.TrimSpace(cfg.AutoRouter.Slots["fast"])
+					}
+					if modelID == "" {
+						return "", fmt.Errorf("%w: no compaction model configured", daemon.ErrInvalidInput)
+					}
+					sum = &daemon.ChatSummarizer{Chat: v, Registry: registry, ModelID: modelID}
+				}
+				res, err := checkpoints.Rewind(ctx, id, rm, sum)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Rewind %s complete: files=%d transcriptEntries=%d removed=%d", res.Mode, res.CodeChangedFiles, res.TranscriptEntries, res.TranscriptRemoved), nil
+			}
+		}
 		err := tui.Run(tui.Options{
 			Cwd: cwd, Store: store, Registry: registry,
 			RunTurn: func(ctx context.Context, in daemon.TurnInput) (daemon.TurnResult, error) {
 				return agent.RunTurn(ctx, in)
 			},
 			Control: control, Model: model, Mode: mode, ConversationID: conversation,
-			InitialPrompt: prompt, SetMode: setMode,
+			InitialPrompt: prompt, SetMode: setMode, AltScreen: altScreen,
+			ListCheckpoints: listCP, Rewind: rewindCP,
 		})
 		if err != nil {
 			return fail(stderr, err)
