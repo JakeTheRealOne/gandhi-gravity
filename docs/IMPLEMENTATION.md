@@ -560,7 +560,7 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `blamecmd`, `agentcmd`.
 
-### A5 (finished backend) — Git Notes Sync, `git blame` Tie-Break (2026-12-23, working tree)
+### A5 (finished backend) — Git Notes Sync, `git blame` Tie-Break (2026-12-23, commit `1c42abd`)
 
 **Shipped:**
 * `packages/daemon/gitnotes.go` — `WriteGitNotesForCommit(repoRoot, commit, records)` (validate hex commit, compact JSON ≤4 MiB, `git -C <root> notes --ref=refs/notes/gandhi-blame add -f -F - <commit>` with sanitized env; verifies commit exists; never touches index/HEAD), `ReadGitNotes(repoRoot)` (lists notes on `refs/notes/gandhi-blame`, merges/dedupes by `hunk_id`, corrupt JSON → `ErrCorrupt`), `GitBlameLines(repoRoot, relFile)` parsing `git blame --porcelain -w -C` into current→original line mappings, and `LocateProvenanceWithOrigins` (uses blame original-line overlap as a tie-breaker when a hash sequence matches multiple positions).
@@ -577,7 +577,7 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `blamecmd`, `agentcmd`.
 
-### A6 (partial) — `/review` & `/security-review` Engine, Finding Schema, Headless CLI (2026-12-23, working tree)
+### A6 (partial) — `/review` & `/security-review` Engine, Finding Schema, Headless CLI (2026-12-23, commit `8fb3434`)
 
 **Shipped:**
 * `packages/proto/schemas/review_findings.schema.json` — FSD §7.4 finding report contract (`mode`, `summary`, `findings[]` with id/severity/category/cwe/owasp/file/startLine/endLine/title/explanation/suggestedReplacement).
@@ -600,7 +600,7 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `reviewcmd`. Live NeuralWatt check: `gg security-review main.go --model openai-compatible/deepseek-v4.1-flash --json` returned a valid `security-review` report with `SEC-001` SQL-injection finding tagged `CWE-89` / `A03:2021-Injection` and the scope footer.
 
-### A6 (continued) — Stacked Review & Permission-Gated `--fix` (2026-12-23, working tree)
+### A6 (continued) — Stacked Review & Permission-Gated `--fix` (2026-12-23, commit `6962b39`)
 
 **Shipped:**
 * `packages/daemon/review.go` — `ReviewTarget.Stack`, `GatherStackDiffs` (base merge-base resolution: explicit `--branch` base or auto `main`/`master`/`origin/main`/`origin/master`; `rev-list --reverse base..HEAD`, max 50 commits, per-commit `git show --format= --no-color --no-ext-diff` diffs, path filter), `RunReview` sequential per-commit loop with prior-summary context, per-report validation, unique merged finding IDs (`id-<shortsha>` suffix on collision), combined summary truncated to 4096 runes; extracted `resolveReviewModel`/`runReviewDiff`.
@@ -660,7 +660,7 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 13. ~~**A3:** settings + flags parity~~ — done (`e043bc2`, `ab97962`); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
 14. ~~**A4:** daemon/security gaps~~ — partial committed (`10a0ba2`, `367fd44`, `b9bc442`); remaining — `gg server` attach (`--server`), sandbox 403 marker, `gg local pull`/`serve`/VRAM badges, Unix sandbox live + real keyring verification, Restricted Mode gating for remaining loaders.
 15. ~~**A5:** Agent Blame provenance backend~~ — complete (`33b41f5`, `1c42abd`); remaining non-backend `/blame` slash (A7), UI popover + auto notes on commit.
-16. ~~**A6:** `/review` & `/security-review` backend~~ — done (`8fb3434` + 2026-12-23 remainder working tree): engine, finding schema, uncommitted/path/`--branch`/`--stack`, permission-gated `--fix`, CLI text/JSON, security scope footer. Remaining — PR target, slash/UI rendering, review cost ledger → then A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+16. ~~**A6:** `/review` & `/security-review` backend~~ — done (`8fb3434`, `6962b39`): engine, finding schema, uncommitted/path/`--branch`/`--stack`, permission-gated `--fix`, CLI text/JSON, security scope footer. Remaining — PR target, slash/UI rendering, review cost ledger → then A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
 17. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
 18. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 
