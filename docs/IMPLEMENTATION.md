@@ -2,6 +2,8 @@
 
 This file records what has actually been implemented, the decisions behind it, and what is deferred so future agents do not re-derive or accidentally break it. It is maintained per AGENTS.md §6 Verification Gate 6: **update this file after every completed feature/slice**, and keep the "Current Implementation Status" summary in AGENTS.md §2 in sync when layout, stack, or build commands change.
 
+**Source of truth:** the three files in `specs/` (`gandhi_gravity_prd.md`, `gandhi_gravity_fsd.md`, `gandhi_gravity_stitch_ui_components.md`, plus `gandhi_gravity_design_system.md`) define requirements. This file and `STATUS.md` must follow them; where the code diverges from a spec, record it as an open gap rather than changing the spec from here.
+
 ---
 
 ## 1. Toolchain & Commands
@@ -25,7 +27,7 @@ This file records what has actually been implemented, the decisions behind it, a
 **Shipped:**
 * `packages/proto/gandhi/vault/v1/vault.proto` + `gen/go/gandhi/vault/v1/vault.pb.go` — `VaultService` contract: `AddKey`, `ListKeys`, `GetKey`, `UpdateKey`, `RotateKey`, `SetKeyEnabled`, `DeleteKey`, `TestKey`, `UnlockVault`, `LockVault`. Secrets and custom header values exist only in request messages; no response carries them. Go struct JSON tags match proto JSON field names; proto `KeyTestStatus` maps to vault status strings `valid | invalid | error`.
 * `packages/vault` — `crypto.go`, `keyring.go`, `mask.go`, `providers.go`, `vault.go`.
-* `packages/cli` — `cmd/gg/main.go` (only `vault` and `help` so far) and `internal/vaultcmd/vault.go`: `gg vault add|list|edit|test|rotate|remove|unlock|lock`. Secrets are read from stdin only (hidden with `x/term` on a TTY), never from argv; `unlock`/`lock` act on process-local memory because each CLI invocation is short-lived.
+* `packages/cli` — `cmd/gg/main.go` (only `vault` and `help` so far) and `internal/vaultcmd/vault.go`: `gg vault add|list|edit|test|rotate|remove|unlock|lock`. `edit` accepts label, base URL, custom headers, and `--enable|--disable` (mutually exclusive); `test` reports validity and latency (`LatencyMs`). Secrets are read from stdin only (hidden with `x/term` on a TTY), never from argv; `unlock`/`lock` act on process-local memory because each CLI invocation is short-lived.
 * `LICENSE` (Apache-2.0), `go.work`.
 
 **Design decisions & invariants (do not break without updating this file):**
@@ -82,11 +84,10 @@ This file records what has actually been implemented, the decisions behind it, a
 * `packages/daemon/store_test.go` — default data dir, project/conversation lifecycle, title-lock rule, annotations, validation, transcript JSONL + permissions + corrupt detection, delete cleanup, project-detach FK, filters/parent/archive/tags, multi-page keyset pagination, two instances sharing the store, concurrent writers across two stores.
 * `packages/daemon/service_test.go` — Connect JSON round trip (create/list/get/update/delete), error code mapping, raw JSON camelCase shape, cross-instance second daemon client + transcript share, header enforcement (CSRF/protocol/content-type/method/empty token).
 
-**Deferred / follow-ups / shortcuts:**
-* `gg server` process lifecycle, `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child env injection, and the 403 inside terminal sandbox (sandbox/marker not implemented yet).
-* CLI consumption: `gg conversations list|clean|compact` and `gg -c` resume/fork still unimplemented; only the store + HTTP API exist.
+**Deferred / follow-ups / shortcuts (current state):**
+* Still open: `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child env injection, 403 inside terminal sandbox (marker), and orphaned shadow-checkpoint cleanup on conversation delete.
+* Landed in later slices: `gg server` lifecycle (`f5e7bea`), `gg conversations list|clean|compact`, `gg -c` resume (`f5e7bea`), shadow checkpoints (`cea9741`). Fork is still unimplemented.
 * Artifact content CRUD under `brain/<id>/` (PRD-CAP-008); only the brain dir lifecycle exists here.
-* Orphaned shadow-checkpoint cleanup on conversation delete (PRD-CAP-005 checkpoints don't exist yet).
 * TypeScript proto bindings for the UI/remote client.
 * `run_state` stays `idle`; no agent runtime yet to transition it. Cost summary is populated by the ledger (PRD-OSS-004 below).
 
@@ -118,11 +119,10 @@ This file records what has actually been implemented, the decisions behind it, a
 * `packages/daemon/models_test.go` — default config, upsert/get/reopen/edit persistence, auto router validation and delete-in-use guard, profile validation table, corrupt/strict JSON cases, catalog sync override preservation/idempotency/errors.
 * `packages/daemon/ledger_test.go` — cost math, estimated vs reported costs, conversation summary aggregation, filters, reopen persistence, validation.
 
-**Deferred / follow-ups / shortcuts:**
-* CLI surfaces (`gg models`, `gg cost`, `gg vault` catalog) and UI; registry/ledger are library + HTTP-store only.
-* Provider adapters for `google-genai`, `azure-foundry`, `vertex-ai`, `aws-bedrock`, `litert-lm`; streaming responses, tool/function calls, multimodal content.
-* Auto router execution (`Auto -> slot` selection, attribution badge, Orchestrator, local GPU governor) — PRD-MOD-004 is a separate slice; registry only validates/stores mappings.
-* OpenAI-family thinking-budget wire mapping, Anthropic effort→budget mapping; compaction settings and spend caps (PRD-MOD-003 / PRD-OSS-005).
+**Deferred / follow-ups / shortcuts (current state):**
+* Landed in later slices: `gg models`, `gg cost` (`f5e7bea`); tool/function calls (`ff14703`); Auto slot selection + attribution + local GPU governor (`33bac89`).
+* Still open: UI; `gg vault` catalog; provider adapters for `google-genai`, `azure-foundry`, `vertex-ai`, `aws-bedrock`, `litert-lm`; streaming responses, multimodal content; Orchestrator (PRD-MOD-005).
+* Still open: OpenAI-family thinking-budget wire mapping, Anthropic effort→budget mapping; spend caps (PRD-OSS-005). Compaction settings landed in `d13b966` (PRD-MOD-003).
 * Real-network provider tests (all fake/httptest) and non-OpenRouter/Anthropic catalog shapes.
 * `shortcut:` `models.json` cross-process last-writer-wins lock; ledger cross-DB summary update; `RecordUsage` doesn't bump conversation `update_time`.
 * TypeScript bindings for schemas/proto.
@@ -156,9 +156,9 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Tests:** `packages/daemon/permissions_test.go` covers no-rule defaults, admin/shared/project/global precedence and hot reload, ignored extra settings fields, 8 malformed-config cases, compound/pipeline/subshell/backtick/wrapper/encoded/env/redirection handling (including nested backticks, `>&word`, quoted/escaped args, PowerShell/cmd prefixes, script-file/wsl wrappers, `$VAR` expansion), symlink/workspace-relative/double-star file paths, Windows path aliases, localhost port isolation + URL traversal/canonicalization, MCP, and wildcard/path glob unit cases.
 
-**Deferred / follow-ups / shortcuts:**
-* No integration into a tool loop or agent runtime yet; no approval UI/remote synchronization; no `/permissions` CLI/manage command.
-* Workspace Trust / Restricted Mode (PRD-SEC-002) is not implemented, so workspace `.agents` rule files are always loaded for now.
+**Deferred / follow-ups / shortcuts (current state):**
+* Landed in later slices: tool-loop integration (`05edf38`, `ff14703`), Workspace Trust / Restricted Mode (`deb26a3`).
+* Still open: approval UI/remote synchronization; `/permissions` manage command; settings path reconciliation — **global permission rules are read from `~/.gandhi-gravity/config/settings.json` while FSD §5.2 places the `permissions` key in `~/.gandhi-gravity/cli/settings.json`**.
 * Admin policy fields beyond permissions (allowed provider base URLs, sandbox requirement, MCP allowlists, relay URL — PRD-GOV-001) belong to later slices.
 * Shell analyzer is conservative, not a full POSIX AST: scripts invoked by file (`bash script.sh`), aliases/functions, and code builtins (`python -c`, `node -e`, …) are not inspected; they still require an explicit matching command rule (default Ask). Encoded/opaque PowerShell is forced to Ask. Windows configurable execution shell selection is a later slice.
 * `Evaluate` returns config errors; any caller must treat an error as Deny.
@@ -180,12 +180,11 @@ This file records what has actually been implemented, the decisions behind it, a
 * **`write_file`:** args `path`, `content` (required, empty allowed; ≤16 MiB); atomic temp+fsync+rename, creates parent dirs, preserves existing mode else `0644`; gated as `write_file`.
 * **`edit_file`:** args `path`, `edits` (1–1000 `{oldText,newText}`); each `oldText` must match **exactly once** at the time it is applied; edits applied sequentially in memory and written atomically only if all succeed; preserves mode; gated as `write_file`; file/result ≤16 MiB.
 * **`run_command`:** args `command`, optional `cwd` (canonical path must resolve inside workspace; default workspace), optional `timeoutMs` (default 120 s, allowed 100 ms–10 min); permission action `command` on the raw command string; runs resolved shell with `exec.CommandContext`; stdout/stderr captured separately with 256 KiB caps + truncation flags; output JSON `{command, cwd, shell, exitCode, stdout, stderr, stdoutTruncated?, stderrTruncated?, timedOut?, durationMs}`; `IsError` when exit ≠ 0 or timed out. `shortcut:` timeout kills only the direct shell process (no process-group/job-object cleanup); async/background task APIs (`WaitMsBeforeAsync`, `NotificationTimeoutSeconds`, `IsDaemon`) are not implemented.
-* **Transcript loop helper:** `RunToolCalls` executes calls sequentially and appends `role: "tool"` transcript entries with text `tool result: <ToolResult JSON>` via `Store.AppendTranscript`; append errors are returned via `errors.Join` while results are still returned. No LLM tool-calling loop yet — `BuiltinToolDefinitions()` exposes the four tool JSON schemas for the next adapter slice.
+* **Transcript loop helper:** `RunToolCalls` executes calls sequentially and appends `role: "tool"` transcript entries with text `tool result: <ToolResult JSON>` via `Store.AppendTranscript`; append errors are returned via `errors.Join` while results are still returned. No LLM tool-calling loop yet at this slice — `BuiltinToolDefinitions()` exposes the four tool JSON schemas; tool calling and `Agent.RunTurn` land in the FSD §7.1 tool-calling + `gg -p` slice below (`ff14703`).
 
-**Deferred / follow-ups / shortcuts:**
-* Model-facing tool-calling in provider adapters (OpenAI `tools`/`tool_calls`, Anthropic `tool_use`) and a multi-turn agent loop with auto-routing/approval UI; no model/agent runtime yet.
-* Other FSD §7.1 tools: `manage_task`, `schedule`, `ask_question`, `update_focus`, `update_steps`, `search_web`, `search_marketplace`, `list_plugin_accounts`, LSP queries, artifact metadata in `brain/<id>/`.
-* OS sandbox confinement (PRD-SEC-002), Workspace Trust/Restricted Mode, approval card/remote sync, background command persistence, shell resolver caching.
+**Deferred / follow-ups / shortcuts (current state):**
+* Landed in later slices: model-facing tool calling + multi-turn `Agent.RunTurn` loop (`ff14703`); OS sandbox + Workspace Trust/Restricted Mode (`deb26a3`).
+* Still open: approval UI/remote sync, interactive approval prompts; other FSD §7.1 tools: `manage_task`, `schedule`, `ask_question`, `update_focus`, `update_steps`, `search_web`, `search_marketplace`, `list_plugin_accounts`, LSP queries, `ArtifactMetadata` in `brain/<id>/`, `run_command` async/background fields; background command persistence, shell resolver caching, process-group/job-object cleanup.
 * `read_file` 1 MiB single-line cap; `run_command` child-process cleanup; TOCTOU between permission canonicalization and file open/write (sandbox slice should close).
 
 ### PRD-CAP-005 — Shadow-Tree 5-Mode Checkpoints & Partial Compaction (2026-12-23, commit `cea9741`)
@@ -211,13 +210,13 @@ This file records what has actually been implemented, the decisions behind it, a
 * **Transcript writes:** `ReplaceTranscript` validates sequential indices `0..len-1`, allowed roles (`user|assistant|system|tool|summary`), text bounds, summary ranges, then atomically swaps the JSONL file (0600) and bumps conversation `update_time`.
 * **Security-review hardening (2026-12-23, commit `d54d5a2`):** workspace snapshots use a custom `Lstat`/reparse-aware walk (`path_reparse_windows.go` detects Windows reparse points/junctions, non-Windows checks symlinks) that skips all symlinks/reparse points and `.git` entries; `.gitignore` is applied via `git check-ignore --no-index --stdin -z` on that vetted list, and git stages only explicit literal paths (never recursive `.` traversal). Restore validates target tree modes (`100644`/`100755` only) and every existing path component with `Lstat` against symlinks/reparse points **before** deleting or checking out anything, failing closed (with rollback) if a link/junction would be traversed. Tests cover junction/symlink snapshot exclusion, preview leakage, and fail-closed restore.
 
-**Deferred / follow-ups / shortcuts:**
-* Auto-snapshot hooks are not wired into `ToolExecutor`/an agent loop yet — callers must invoke `CreateCheckpoint` before each prompt turn and before the first file-mutating tool.
+**Deferred / follow-ups / shortcuts (current state):**
+* Landed in later slice `ff14703`: auto-snapshot wiring into `Agent.RunTurn` (pre-turn and before first mutating tool).
 * Symlink/junction/reparse entries inside a workspace are excluded from snapshots entirely (not backed up or restored) for safety.
-* `DeleteConversation` does not yet remove checkpoint rows/refs/shadow objects tied to the conversation (PRD-CAP-001 cleanup); `CheckpointEngine` has no cross-project GC sweep yet.
+* Still open: `DeleteConversation` does not remove checkpoint rows/refs/shadow objects tied to the conversation (PRD-CAP-001 / FSD §1.2 cleanup); `CheckpointEngine` has no cross-project GC sweep yet; summarize modes (4)/(5) not exposed via CLI/slash yet.
 * Large files `> 50 MiB` are absent from shadow trees and therefore untouched by restore (by design, recorded here).
 * `ModelSummarizer` usage is not recorded in the cost ledger; `state.summary` is not updated from compaction output.
-* No `/rewind` UI/CLI (`gg checkpoints`), no preview size cap, no shadow checkpoint creation for forks/worktrees yet.
+* No `/rewind` UI/CLI picker yet (`gg checkpoints list/diff/restore/gc` landed in `f5e7bea`; slash/UI still absent), no preview size cap, no shadow checkpoint creation for forks/worktrees yet.
 
 ### FSD §7.1 tool-calling + headless `gg -p` (PRD-CAP-020 / FSD §3.1–3.2) (2026-12-23, commit `ff14703`)
 
@@ -242,14 +241,13 @@ This file records what has actually been implemented, the decisions behind it, a
 * **`gg -p` setup:** opens the unified store (`~/.gandhi-gravity/data`), `models.json` registry, encrypted vault (`Unlock(nil)`: passphrase file or OS keyring), permission engine rooted at cwd, tool executor, and checkpoint engine for cwd (requires `git` on PATH). Text mode prints only the answer text to stdout and an attribution/model + token + cost receipt to stderr; JSON mode prints `TurnResult` JSON to stdout with no stderr receipt. Invalid flags/usage exit 2; runtime failures exit 1.
 * **Title:** new conversations get an unlocked title from the first line of the prompt (control chars stripped, ≤80 runes, `"Untitled"` if blank).
 
-**Deferred / follow-ups / shortcuts:**
+**Deferred / follow-ups / shortcuts (current state):**
 * `shortcut:` slash commands are not implemented; leading `/` prompts are always passed literally (flag is accepted for forward compatibility).
 * `shortcut:` persisted tool-result transcript entries lack structured call IDs and are not replayed into later turns' model history.
-* `stream-json` / `--input-format stream-json|json`, `--json-schema`, `-c` resume, `--offline` with local `openai-compatible` base URLs, interactive approval prompts, `Orchestrator`, and multi-slot Auto routing remain deferred.
-* No context-ceiling enforcement, auto-compaction, or spend caps in `RunTurn`; no streaming responses; tool calls execute sequentially; no tool result size trimming beyond tool limits.
+* Landed in later slices: `-c` resume and `gg models`/`gg cost`/`gg conversations`/`gg checkpoints` (`f5e7bea`); context-ceiling enforcement + auto/ask/off compaction (`d13b966`); multi-slot Auto routing (`33bac89`).
+* Still open: `stream-json` / `--input-format stream-json|json`, `--json-schema`, `--offline` with local `openai-compatible` base URLs, interactive approval prompts, `Orchestrator`, spend caps (PRD-OSS-005); streaming responses; sequential tool calls; no tool result size trimming beyond tool limits.
 * `historyMessages` may grow unbounded across turns; transcript tool results can include workspace data by design (local 0600 files).
 * Checkpoint failure on an existing conversation aborts the turn; on a new conversation an empty conversation row/dir may remain if checkpoint creation fails after creation.
-* No `gg models`, `gg cost`, or conversation management CLI yet; `--conversation` is the only way to continue a thread from the CLI.
 
 ### PRD-SEC-002 — Workspace Trust (Restricted Mode) & OS Kernel Sandboxing (2026-12-23, commit `deb26a3`)
 
@@ -281,8 +279,8 @@ This file records what has actually been implemented, the decisions behind it, a
 * `packages/cli/internal/trustcmd/trust_test.go` — CLI flow, relative paths, list/help/errors, corrupt status.
 * `packages/cli/internal/agentcmd/agent_test.go` — Additions: Restricted Mode ignores repo allow rule (denied headless), restricted JSON flag/no stderr notice, trust add enables rule, `--sandbox` JSON output.
 
-**Deferred / follow-ups / shortcuts:**
-* macOS Seatbelt and Linux bubblewrap code is compile-checked (`GOOS=darwin`, `GOOS=linux`) and their profile/arg builders are unit-tested, but live execution was only possible on Windows; they need runtime verification on macOS/Linux hosts.
+**Deferred / follow-ups / shortcuts (current state):**
+* macOS Seatbelt and Linux bubblewrap code is compile-checked (`GOOS=darwin`, `GOOS=linux`) and their profile/arg builders are unit-tested, but live execution was only possible on Windows; they need runtime verification on macOS/Linux hosts (still open).
 * Restricted Mode currently gates only workspace `.agents` permission rule files. Workspace `mcp_config.json`, `hooks.json`, workspace custom agents, Python workflows, plugin binaries, and repo env vars are not implemented/loaded yet; their loaders must consult `WorkspaceTrust.IsTrusted`. The Workspace Trust modal/UI is deferred.
 * `shortcut:` trust settings writes are last-writer-wins across processes; add file locking if concurrent GUI/CLI edits matter.
 * `shortcut:` Windows ACL edits persist on disk: workspaces retain the container SID full-control ACE, and masked files have inheritance disabled with the two SIDs removed; there is no unmask/restore command, and container profiles accumulate under `AppData\Local\Packages\<container>`. `icacls` runs recursively over the workspace at sandbox creation and the workspace is re-walked before every command (cost scales with workspace size).
@@ -306,7 +304,7 @@ This file records what has actually been implemented, the decisions behind it, a
 * **`gg server run`:** rejects non-loopback `--addr` (only `localhost`, `127.0.0.1`, or any loopback IP; default `127.0.0.1:0`) before listening. Generates a random 32-byte hex CSRF token per run, serves only `daemon.NewConversationHTTPHandler` (Connect JSON, POST + CSRF + protocol + content-type enforcement from PRD-CAP-001), and writes `~/.gandhi-gravity/cli/daemon/server.json` (dir 0700, file 0600, atomic replace) with `{pid, address, csrfToken, startedAt}`. On context cancel (SIGINT/SIGTERM) shuts down with a 5s deadline and removes the state file only if the pid still matches. Prints only the URL, never the token.
 * **`start`/`restart`:** spawn `<gg> server run --addr <addr>` as a detached child (Unix `Setsid`; Windows `CREATE_NEW_PROCESS_GROUP|CREATE_NO_WINDOW`), stdout/stderr appended to `~/.gandhi-gravity/cli/daemon/server.log` (0600), then poll the state file up to 5s. Already-running `start` is idempotent (exit 0). `restart` reuses the previous non-ephemeral address. `stop` kills the pid, waits up to 3s, removes state. `status`/`stop` treat dead-pid state as not running and delete the stale file. `status --json` omits the CSRF token. Liveness: Windows `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess == STILL_ACTIVE`; Unix `kill(pid, 0)`.
 * **`gg models`:** all operations go through `daemon.ModelRegistry` (`list`/`add`/`edit`/`router`); `edit` applies only explicitly-set flags; `add` defaults `thinking.mode="off"`. `sync [provider] [--key]` opens the vault with `Unlock(nil)`, resolves an enabled vault key per provider (ambiguous keys require `--key`; provider mismatch/ambiguity is usage exit 2), and calls `SyncCatalog` (add-only, existing profiles preserved). `--json` supported on every subcommand.
-* **`gg cost`:** reads `Store.ListLedgerEntries`; `--session` passes through, `--today`/`--month` filter on local-midnight/month-start against `CreatedAt`; mutual exclusion enforced. Aggregates per provider+model (cost desc, then names); human table shows `CACHED = cacheRead + cacheWrite` and a TOTAL row; JSON `{filter, totals, byProviderModel}`.
+* **`gg cost`:** reads `Store.ListLedgerEntries`; `--session` passes through, `--today`/`--month` filter on local-midnight/month-start against `CreatedAt`; mutual exclusion enforced. Aggregates per provider+model (cost desc, then names); human table columns `INPUT / OUTPUT / REASONING / CACHED (= cacheRead + cacheWrite) / COST / ENTRIES` plus a TOTAL row; JSON `{filter, totals, byProviderModel}`.
 * **`gg checkpoints`:** `cwd` is the workspace; opens store + `NewCheckpointEngine`. `list` filters by project/conversation; `diff` calls `PreviewCheckpointDiff` (`(no changes)` when empty); `restore` maps `--code-only`→`code_only`, `--chat-only`→`chat_only`, default `code_and_chat` (nil summarizer); `gc` calls `Prune`. No `summarize_tail`/`summarize_prefix` CLI flags yet.
 * **`gg conversations`:** `list` paginates via `PageSize`/`PageToken` (`--limit` default 20, `--all` includes archived, `--json`). `clean` deletes **only archived** conversations, `--dry-run` lists without deleting, `--json` `{dryRun, deleted}`. `compact <id> [--model <id>]` picks `--model` else `autoRouter.fast`, opens vault/registry, calls `ModelSummarizer.Summarize` on all transcript entries, and atomically replaces the transcript with one `role:"summary"` entry `{Index:0, SummaryRange:{0, len-1}}` mirroring `buildPrefixSummary`.
 * **`-c`/`--continue`:** resolved after opening the store via `ListConversations{PageSize:1}` (most recently updated non-archived); never contacts a provider when the store is empty.
@@ -319,13 +317,14 @@ This file records what has actually been implemented, the decisions behind it, a
 * `conversationscmd_test.go` — pagination/filters/JSON, archived-only clean + dry-run, compact with fake provider + `autoRouter.fast` fallback, error cases.
 * `agentcmd_test.go` — `-c` resumes most recent conversation, empty-store error, mutual exclusion with `--conversation`.
 
-**Deferred / follow-ups / shortcuts:**
+**Deferred / follow-ups / shortcuts (current state):**
+* Landed in later slices: `--context-size`/`--auto-compact` + `GG_CONTEXT_SIZE`/`GG_AUTO_COMPACT` (`d13b966`).
 * `gg server` does not yet inject `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` into `run_command` child env, serve remote-control/web client, or attach CLI commands/TUI to the daemon; `start`/`stop` state writes are last-writer-wins across concurrent invocations (`shortcut:` add file lock if needed); `stop` kills only the direct server pid.
 * `gg conversations clean` only removes archived threads (no age/empty-thread heuristics) and does not remove checkpoint rows/refs for deleted conversations (same PRD-CAP-005 cleanup gap).
 * `gg conversations compact` relies on `ModelSummarizer` whose token usage is not recorded in the cost ledger; no partial range selection.
 * `gg checkpoints restore` does not expose the two summarize modes or a diff preview; `gc` prunes only the current workspace's project.
 * `gg models sync`/all model subcommands mutate `models.json` without cross-process locking (existing last-writer-wins shortcut).
-* Not implemented yet: `gg acp`, TUI/Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`, `gg relay`, `gg remote-control`, `gg agents`, `gg install`, `gg update`, `gg changelog`, `gg mic-serve`, and the remaining startup flags (`--mode`, `--effort`, `--thinking-budget`, `--context-size`, `--auto-compact`, `--max-spend`, `--json-schema`, `--settings`, etc.).
+* Not implemented yet: `gg acp`, TUI/Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`, `gg relay`, `gg remote-control`, `gg agents`, `gg install`, `gg update`, `gg changelog`, `gg mic-serve`, and the remaining startup flags (`--mode`, `--effort`, `--thinking-budget`, `--max-spend`, `--agent`, `--add-dir`, `--json-schema`, `--settings`, `--remote-control`, `--connect-host`/`--ssh-host`, `--server`/`--no-server`, `--project`/`--new-project`/`--log-file`).
 
 ### PRD-MOD-004 + PRD-MOD-002 — Auto Complexity Routing & Local GPU Concurrency Governor (2026-12-23, commit `33bac89`)
 
@@ -341,8 +340,8 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Tests:** `auto_router_test.go` covers reasoning/coding/fast/offline-local slot selection with four configured slots, offline fallback to another local slot, empty chosen-slot legacy fallback, and all-cloud offline `ErrOfflineBlocked`; `gpu_governor_test.go` covers max=1 serialization, max=2 overlap, cancelled waiter, cloud call unaffected while local slot busy, and option validation/clamping. Existing auto fallback test uses a neutral long prompt to exercise legacy order.
 
-**Deferred / follow-ups / shortcuts:**
-* Heuristic is keyword/length based; it does not yet use transcript token length, slash commands, tool/diff presence, or error-stack context beyond prompt text; `openrouter/auto` delegation and `Orchestrator` are still unimplemented.
+**Deferred / follow-ups / shortcuts (current state):**
+* Heuristic is keyword/length based; it does not yet use transcript token length, slash commands, tool/diff presence, or error-stack context beyond prompt text (FSD §7.5); `openrouter/auto` delegation and `Orchestrator` are still unimplemented.
 * Governor is per-process only (no cross-process local GPU coordination); the default shared governor is not injected from `settings.json` `localMaxConcurrency`, `GG_LOCAL_MAX_CONCURRENCY`, or CLI flags yet; explicit `LocalMaxConcurrency > 0` creates a per-agent governor rather than a shared one.
 * `Chat` panic would not return the slot (no `defer` release); streaming/cancellation semantics of local requests are unchanged otherwise.
 
@@ -369,13 +368,25 @@ This file records what has actually been implemented, the decisions behind it, a
 * `compaction_test.go` — auto compaction replaces transcript, summary range, pinned rules injected on normal call and absent from summarizer/stored transcript; ask pauses with zero provider calls and unchanged transcript; off proceeds; summarizer error leaves transcript untouched; missing compaction model; ceiling precedence/estimate/threshold unit cases.
 * `agentcmd_test.go` — invalid `--auto-compact`/`--context-size`/`GG_CONTEXT_SIZE` exit 2; ask pause through CLI with no provider call; off proceeds; auto via env + settings `compactionModel` compacts and returns `compacted: true`; secret scan.
 
-**Deferred / follow-ups / shortcuts:**
-* `Ask` interactive prompt (Compact Now / Summarize Partial Range / Continue Without Compacting) is not built; headless returns `ErrCompactionPause` (exit 1) and callers must compact or rerun with `--auto-compact off`.
+**Deferred / follow-ups / shortcuts (current state):**
+* `Ask` interactive prompt (Compact Now / Summarize Partial Range / Continue Without Compacting) is not built; headless returns `ErrCompactionPause` (exit 1) and callers must compact manually (`gg conversations compact`, `f5e7bea`) or rerun with `--auto-compact off`.
 * `EstimateTokens` is a heuristic; no streaming token accounting or context/cost ring UI yet; request estimate ignores message tool calls and image parts.
 * Compaction summary token usage is still not recorded in the cost ledger (same gap as `ModelSummarizer`), and `conversation.state.summary` is not updated.
 * No `/compact` slash command or settings-write path (`settings.json` is read-only here; trust writes remain the only writer).
 * Workspace `AGENTS.md` and other 5-tier customizations are not loaded yet; pinned global rules are a single concatenated cap with no per-file budget.
 * Auto compaction only runs once per turn before the model call; tool-iteration growth can still exceed the ceiling mid-turn.
+
+### Documentation Alignment — STATUS ↔ specs (2026-12-23, docs only, no code commit)
+
+**Changed:**
+* `STATUS.md` aligned row-by-row to the three spec files; ratings downgraded where a non-UI spec criterion is unmet (`PRD-CAP-001` orphan-checkpoint cleanup + child env, `PRD-MOD-003` interactive Ask choices, `PRD-MOD-004` classifier inputs/`openrouter/auto`, `--model` `orchestrator` value, `permissions` settings-key path).
+* `STATUS.md` §5 rewritten as an ordered roadmap with testing-today, per-slice dependency table, and explicit **CLI MVP** (after A1–A7) and **UI MVP** (after B1–B5) definitions and test gates.
+* Added missing FSD items: `GG_UPDATE_URL`, injected `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID`, desktop Settings `Projects`/`Report Issue`, Stitch tokens `sidebarStrong`/`cardBorderStrong`/`bg-muted`, filesystem-map missing paths.
+* `docs/IMPLEMENTATION.md` stale "deferred" lists updated to show what landed in later slices.
+
+**Open spec/implementation discrepancies (tracked in `STATUS.md`, not fixed here):**
+* FSD §5.2 places `permissions` in `~/.gandhi-gravity/cli/settings.json`; `packages/daemon/permissions.go` reads global rules from `~/.gandhi-gravity/config/settings.json`. Decide which side moves in slice A3.
+* FSD heading counts are internally inconsistent with their own tables ("19" subcommands vs 20 rows; "57" slash commands vs 58; "27" flags vs 31 distinct flag names) — `STATUS.md` tracks the table rows verbatim.
 
 ---
 
@@ -395,7 +406,7 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 * Setup/prerequisites are documented in `README.md` and `AGENTS.md` §1. Tests are hermetic (temp HOME, fakes); no credentials/network required. `go test ./packages/...` does not work from the root — name the module paths explicitly.
 * Working tree is clean except untracked `.claude/` (local harness config, intentionally not committed).
 * Known environment limits: live OS sandbox execution was only possible on Windows AppContainer (macOS Seatbelt / Linux bubblewrap need live runtime verification on those hosts); real OS keyring integration is untested (tests use a fake keyring).
-* Next planned slices: PRD-OSS-005 spend circuit breakers, remaining CLI surfaces (`gg acp`, TUI/Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`, relay/remote-control), then TypeScript `packages/ui` (theme tokens + `CMP-01..18` / `MNU-01..27`), desktop and web-remote. See `docs/IMPLEMENTATION.md` §4 and `STATUS.md` §5.
+* Next planned slices and MVP gates: see **`STATUS.md` §5** (source of truth for the roadmap) and §4 below. Next slice is PRD-OSS-005 spend circuit breakers; CLI MVP gate after A1–A7; UI MVP gate after B1–B5.
 
 ## 3. Conventions for New Slices
 
@@ -416,4 +427,9 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 8. ~~`gg server` + CLI management commands (`gg models`, `gg cost`, `gg checkpoints`, `gg conversations`, `-c` resume)~~ — done (`f5e7bea`); daemon attachment/env injection still deferred.
 9. ~~`Auto` complexity routing + local GPU concurrency governor (PRD-MOD-002/004)~~ — done (`33bac89`, heuristic + per-process governor; settings/CLI wiring deferred).
 10. ~~Context/compaction policy + pinned global rules (PRD-MOD-003)~~ — done (`d13b966`); interactive Ask prompt and `/compact` still deferred.
-11. Agent governance remaining: spend circuit breakers (PRD-OSS-005), then remaining CLI surfaces (`gg acp`, TUI, Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`) and UI theme tokens + CMP primitives / desktop / web-remote.
+11. **Next (A1):** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume.
+12. **CLI MVP path:** A2 context/compaction/router gaps → A3 settings + flags parity → A4 daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+13. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
+14. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
+
+Full slice details, dependencies, and gate definitions live in `STATUS.md` §5.1–§5.5.

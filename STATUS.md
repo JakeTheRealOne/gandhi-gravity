@@ -1,6 +1,6 @@
 # Gandhi Gravity — Development Status Matrix
 
-Read this file with `AGENTS.md` and `docs/IMPLEMENTATION.md`. `AGENTS.md` holds the non-negotiable rules and invariants; `docs/IMPLEMENTATION.md` holds the detailed per-slice decisions, tests, and `shortcut:` notes. This file is the quick status map of every requirement, feature, command, flag, tool, and UI component from `specs/`.
+Read this file with `AGENTS.md` and `docs/IMPLEMENTATION.md`. **`specs/` is the single source of truth** (PRD `specs/gandhi_gravity_prd.md`, FSD `specs/gandhi_gravity_fsd.md`, UI components `specs/gandhi_gravity_stitch_ui_components.md`, design system `specs/gandhi_gravity_design_system.md`). `AGENTS.md` holds the non-negotiable rules and invariants; `docs/IMPLEMENTATION.md` holds the detailed per-slice decisions, tests, and `shortcut:` notes. This file maps implementation status onto every spec requirement, feature, command, flag, tool, and UI component, and carries the next-step roadmap and MVP gates in §5.
 
 **Branch:** `dev` · **Last updated:** 2026-12-23 · **Latest verified code commit:** `6b0b429`
 
@@ -10,9 +10,11 @@ Read this file with `AGENTS.md` and `docs/IMPLEMENTATION.md`. `AGENTS.md` holds 
 
 | Status | Meaning |
 | :--- | :--- |
-| **Done** | Implemented and covered by headless Go tests (`go test ./packages/...` green). Remaining UI-only wiring is tracked separately in the UI sections. |
-| **On it** | Partially implemented or active work: some code/tests exist but the spec acceptance criteria are not complete. Check `docs/IMPLEMENTATION.md` for the exact gap before starting. |
+| **Done** | Every acceptance criterion in the spec is implemented and covered by headless Go tests (`go test` green). Remaining UI-only wiring is tracked separately in the UI sections. |
+| **On it** | Partially implemented: some code/tests exist, but one or more **non-UI** acceptance criteria in the spec are not complete. The note names the exact gap. |
 | **To do** | Not started. |
+
+Status rows mirror the spec tables in order. Where a spec heading and its table disagree, the table rows are tracked here verbatim (see the footnotes under §3.3, §3.4, and §3.6).
 
 Stack: Go for `packages/proto`, `packages/vault`, `packages/daemon`, `packages/cli` (and planned `packages/relay`); TypeScript planned for `packages/ui`, `desktop`, `web-remote`, `extensions`. No native mobile apps (out of scope; desktop web browsers only).
 
@@ -46,19 +48,19 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | :--- | :--- | :--- | :--- |
 | PRD-OSS-001 | Apache-2.0 open-source distribution & reproducible builds | On it | `LICENSE` (Apache-2.0), `go.work`, per-package modules. No CI pipeline, reproducible builds, or release checksums yet. |
 | PRD-OSS-002 | Universal multi-provider BYOK connectivity | On it | Vault supports all listed providers (key storage/probes) with hot reload; chat adapters exist only for OpenAI-compatible family + Anthropic. Missing chat/catalog adapters: `google-genai`, `azure-foundry`, `vertex-ai`, `aws-bedrock`, `litert-lm`; no explicit Anthropic-compatible custom gateway type; UI key manager pending. |
-| PRD-OSS-003 | Encrypted local key vault & full lifecycle | Done | `packages/vault` + `gg vault add/list/edit/test/rotate/remove/unlock/lock`. OS keyring unit-tested with fake; real keyring untested; Desktop/Web vault UI pending. |
-| PRD-OSS-004 | Zero-quota PAY-AS-YOU-GO token ledger | Done | `cost_ledger.sqlite`, `ComputeCostUSD`, provider-reported cost diagnostics, `gg cost` (`usage`) breakdown. Non-USD currency conversion and UI ring pending. |
-| PRD-OSS-005 | Optional local spend circuit breakers | To do | No `spendCaps` enforcement, `--max-spend`, `GG_MAX_SPEND_USD`, or pause/resume flow yet. |
+| PRD-OSS-003 | Encrypted local key vault & full lifecycle | Done | `packages/vault` + `gg vault add/list/edit/test/rotate/remove/unlock/lock` (`edit` supports label, base URL, custom headers, and `--enable|--disable`; `test` reports validity and latency). OS keyring unit-tested with fake; real keyring untested; Desktop/Web vault UI pending. |
+| PRD-OSS-004 | Zero-quota PAY-AS-YOU-GO token ledger | Done | `cost_ledger.sqlite` stores input/output/reasoning/cache-read/cache-write tokens, `ComputeCostUSD`, provider-reported cost diagnostics, `gg cost` (`usage`) prints INPUT/OUTPUT/REASONING/CACHED/USD/entries. Remaining: non-USD user-currency conversion and the Context & Cost Ring UI (PRD-CAP-006). |
+| PRD-OSS-005 | Optional local spend circuit breakers | To do | Off by default. Spec asks for soft warnings + hard-pause breakers scoped per turn, per conversation, rolling 24h, and monthly, in USD **or** tokens (PRD), with clean pause + `Resume / Adjust Cap` (`Resume (+$x)` / `Switch to Local Model` banner). FSD §5.2/§3.2 settings: `spendCaps.{perTurnUsd,perSessionUsd,dailyUsd}`, `--max-spend`, `GG_MAX_SPEND_USD`. None implemented. |
 | PRD-OSS-006 | Zero-default telemetry & self-hosted OTLP | On it | Invariant holds: no telemetry code exists and nothing is sent by default. Opt-in OTLP exporter (`GG_OTEL_EXPORTER_OTLP_ENDPOINT`) not implemented. |
 
 ### 2.2 MOD — Models, Local Runtimes & Routing
 
 | ID | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| PRD-MOD-001 | Editable model registry & full parameter control | Done | `models.json` schema + strict validation, catalog sync preserving edits, `gg models list/add/edit/sync/router`. Per-conversation composer overrides and UI editor pending. |
-| PRD-MOD-002 | 100% locally runnable inference & hardware governor | On it | Local provider adapters (`ollama`, `lmstudio`, `vllm`, `litert-lm` store/probe), `--offline` blocking, process-wide `LocalGPUGovernor` (default 1). Missing: llama.cpp discovery, LiteRT specifics, RAM/VRAM detection badges, `settings.localMaxConcurrency`/`GG_LOCAL_MAX_CONCURRENCY` wiring, UI Local Runtimes manager. |
-| PRD-MOD-003 | User-controlled context size & compaction policy | Done | Ceiling precedence, `auto`/`ask`/`off` modes (50–95%), dedicated `compactionModel`, pinned `AGENTS.md`/`GANDHI.md` never evicted, `--context-size`, `--auto-compact`, env vars, settings.json read. Remaining: interactive "Ask" choice UI (Compact Now / Partial Range / Continue), `/compact` slash, UI slider/popover, summary token ledger recording. |
-| PRD-MOD-004 | `Auto` smart model router | Done | 4-slot mapping (`fast`, `coding`, `reasoning`, `localPrivate`), deterministic complexity heuristic, offline→local selection, `Auto -> <model>` attribution. Remaining: `openrouter/auto` delegation, UI model picker at top. |
+| PRD-MOD-001 | Editable model registry & full parameter control | Done | `models.json` schema + strict validation, catalog sync preserving edits, `gg models list/add/edit/sync/router`. Per-conversation composer overrides and the Settings "Models & Parameters" UI (FSD §5.1) pending. |
+| PRD-MOD-002 | 100% locally runnable inference & hardware governor | On it | Local provider adapters (`ollama`, `lmstudio`, `vllm`, `litert-lm` store/probe), `--offline` blocking, process-wide `LocalGPUGovernor` (default 1). Missing: **`llama.cpp`/`llama-server`** runtime support, LiteRT specifics, RAM/VRAM detection badges (*Fits in VRAM* / *Partial Offload* / *Too Large*), `settings.localMaxConcurrency`/`GG_LOCAL_MAX_CONCURRENCY` wiring, UI Local Runtimes manager. |
+| PRD-MOD-003 | User-controlled context size & compaction policy | On it | Ceiling precedence, `auto`/`ask`/`off` modes (50–95%), dedicated `compactionModel`, pinned `AGENTS.md`/`GANDHI.md` never evicted, `--context-size`, `--auto-compact`, env vars, settings.json read, `gg conversations compact`. Gaps: **`Ask Before Compacting` does not offer the three choices** (`Compact Now` / `Summarize Partial Range` / `Continue Without Compacting` — headless only pauses); summary usage not recorded in cost ledger; `state.summary` not updated; `/compact` slash and UI slider/popover pending. |
+| PRD-MOD-004 | `Auto` smart model router | On it | 4-slot mapping (`fast`, `coding`, `reasoning`, `localPrivate`), deterministic complexity heuristic, offline→local selection, `Auto -> <model>` attribution. Gaps: FSD §7.5 classifier inputs **token length, slash command, tool/diff presence, error stack traces** are not used (prompt text only); **`openrouter/auto` delegation** not implemented; UI model picker at top pending. |
 | PRD-MOD-005 | Cross-provider `Orchestrator` pairing | To do | `--model orchestrator` currently returns `ErrUnsupportedModelRef`; planner/executor pairing + escalation not built. |
 | PRD-MOD-006 | Pluggable multimodal adapters (voice/image/web search) | To do | Not started. |
 
@@ -66,11 +68,11 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 | ID | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| PRD-CAP-001 | Unified shared local store across App, CLI & extensions | Done | SQLite + JSONL under `~/.gandhi-gravity/data/`, `ConversationService`, `gg -c` resume. Desktop/IDE/ACP consumers still to build. |
+| PRD-CAP-001 | Unified shared local store across App, CLI & extensions | On it | SQLite + JSONL under `~/.gandhi-gravity/data/`, `ConversationService`, `gg -c` resume. Gaps vs FSD §1.2: `DeleteConversation` does not remove orphaned shadow checkpoints; `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` child-env injection not wired; Desktop/IDE/ACP consumers still to build. |
 | PRD-CAP-002 | Unrestricted dual interface layouts | To do | Desktop UI not started. |
 | PRD-CAP-003 | Rich prompt prefixes, `@` mentions & lockable organization | On it | Lockable conversation titles (`titleLocked`) implemented in store/API. Missing: `/` commands, `@` mentions, media/zip attachments, `!` bash/`?` overlay, drafts, queued prompts. |
 | PRD-CAP-004 | Universal search & command palette | To do | Not started. |
-| PRD-CAP-005 | 5-mode atomic file + chat checkpointing & partial compaction | Done | Private shadow git store, auto pre-turn/pre-mutating-tool snapshots, 5 rewind modes (engine), diff preview, retention, `gg checkpoints list/diff/restore/gc`. Summarize modes are engine-level (not exposed as CLI flags yet); DeleteConversation checkpoint cleanup deferred; UI picker pending. |
+| PRD-CAP-005 | 5-mode atomic file + chat checkpointing & partial compaction | Done | Private shadow git store, auto pre-turn/pre-mutating-tool snapshots, all 5 rewind modes + diff preview + retention (engine), `gg checkpoints list/diff/restore/gc` matching FSD §3.1. Remaining: summarize modes (4)/(5) have no CLI/slash entry point yet (FSD exposes them via `/rewind` and `MNU-26`); delete cleanup tracked under PRD-CAP-001; UI picker pending. |
 | PRD-CAP-006 | Live context & cost ring + `/btw` side questions | To do | Not started. |
 | PRD-CAP-007 | Conversation forking, split panes & Connect RPC | On it | CSRF-protected `ConversationService` Connect HTTP+JSON API implemented. Missing: `/fork`, worktree fork, split panes, composer pill. |
 | PRD-CAP-008 | Structured artifacts, plan gates & inline feedback | On it | `brain/<id>/` directory lifecycle only. Missing: artifact CRUD, plan gates, comments, image region annotations. |
@@ -94,7 +96,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | :--- | :--- | :--- | :--- |
 | PRD-LIFE-001 | Zero-account local-first onboarding | To do | Desktop onboarding not started. |
 | PRD-LIFE-002 | Transparent signed auto-update | To do | `gg update` and updater not implemented. |
-| PRD-SEC-001 | `Deny > Ask > Allow` permission engine | Done | Admin/Shared/Project/Global scopes, shell analyzer hardening, file/URL/MCP evaluators, configurable execution shell. Approval UI/remote sync and `/permissions` manager pending. |
+| PRD-SEC-001 | `Deny > Ask > Allow` permission engine | Done | Admin/Shared/Project/Global scopes, shell analyzer hardening, file/URL/MCP evaluators, configurable execution shell. The shell analyzer is conservative, not a full AST: uninspectable forms (scripts, opaque PowerShell, unresolved vars) force Ask. Approval UI/remote sync and `/permissions` manager pending. |
 | PRD-SEC-002 | OS kernel sandboxing & workspace trust | On it | Windows AppContainer live-tested; macOS Seatbelt & Linux bubblewrap implemented/unit-tested but compile-checked only. Workspace Trust gates `.agents` permission files; `mcp_config.json`, `hooks.json`, custom agents, workflows, plugin binaries, repo env vars not gated yet (loaders not built). |
 | PRD-GOV-001 | Self-hosted/MDM team governance | On it | `admin_settings.json` permission ceiling is loaded and enforced. Missing: allowed provider base URLs, mandatory sandbox, MCP allowlists, relay URL restriction, policy UI/tests. |
 | PRD-NFR-001 | Accessibility & internationalization | To do | UI not started. |
@@ -107,8 +109,8 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 | Component | Status | Notes |
 | :--- | :--- | :--- |
-| §1.1 Turn execution, checkpointing, routing & security lifecycle | On it | Turn loop, checkpoints, auto routing, permissions, sandbox wired. Streaming responses, approval UI, spend pause, orchestrator pending. |
-| §1.2 `ConversationService` Connect HTTP+JSON API | Done | `Create/List/Get/Update/Delete`, CSRF/protocol/content-type enforcement, error mapping. Child-env injection (`GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID`) into sandboxed tools pending. |
+| §1.1 Turn execution, checkpointing, routing & security lifecycle | On it | Turn loop, checkpoints, auto routing, permissions, sandbox wired. Pending: streaming responses, approval UI/remote sync, spend-cap check before enqueue, `Orchestrator`, lifecycle hooks (`SessionStart`/`PreInvocation`/`PreToolUse`/`PostToolUse`/`PostInvocation`/`Stop` — `hooks.json` not started), Agent Blame hunk provenance. |
+| §1.2 `ConversationService` Connect HTTP+JSON API | On it | `Create/List/Get/Update/Delete`, CSRF/protocol/content-type enforcement, error mapping. Pending: `DeleteConversation` removal of orphaned shadow checkpoints; child-env injection (`GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID`) into sandboxed tools; 403 inside terminal sandbox (marker) once sandbox env exists. |
 | §1.3 Encrypted local key vault & provider normalization | On it | See PRD-OSS-002/003. |
 | §1.4 Editable model registry schema (`models.json`) | Done | Schema + validation + catalog sync. |
 | §1.5 Outbound multi-device remote control protocol | To do | Not started. |
@@ -121,7 +123,9 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | §2.2 Custom URI schemes & deep links | To do | Not started. |
 | §2.3 SSH connect, WSL mode, standalone IDE & ACP extensions | To do | Not started. |
 
-### 3.3 CLI Subcommands (FSD §3.1 — 19 subcommands)
+### 3.3 CLI Subcommands (FSD §3.1)
+
+> The FSD §3.1 heading says "All 19 `gg` Subcommands" but its table lists **20** rows; every row is tracked below, plus the extra `gg trust` surface.
 
 | Subcommand | Status | Notes |
 | :--- | :--- | :--- |
@@ -131,7 +135,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `gg blame` | To do | Not started. |
 | `gg changelog` | To do | Not started. |
 | `gg checkpoints` | Done | `list`, `diff <id>`, `restore <id> [--code-only\|--chat-only]`, `gc`, `--json`. |
-| `gg cost` (`usage`) | Done | `--session/--today/--month/--json`; alias `usage` wired. |
+| `gg cost` (`usage`) | Done | `--session/--today/--month/--json`; alias `usage` wired; prints INPUT/OUTPUT/REASONING/CACHED/USD/entries per provider/model. |
 | `gg conversations` | Done | `list`, `clean` (archived-only, `--dry-run`), `compact <id> [--model]`. |
 | `gg help [subcommand]` | On it | Top-level `gg help` works; `gg help <subcommand>` does not forward to subcommand help. |
 | `gg install` | To do | Not started. |
@@ -142,17 +146,19 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `gg plugin` | To do | Not started. |
 | `gg relay` | To do | Not started. |
 | `gg remote-control` | To do | Not started. |
-| `gg server` | Done | `start`, `status`, `stop`, `restart`, `run`; loopback-only, state 0600, detached child. Attach/env injection/remote bridge pending. |
+| `gg server` | Done | `start`, `status`, `stop`, `restart`, `run`; loopback-only, state 0600, detached child. Consumers still to build: Desktop Attach/`/detach`/Agent View/env injection/remote bridge. |
 | `gg update` | To do | Not started. |
-| `gg vault` | Done | `add`, `list`, `edit`, `test`, `rotate`, `remove`, `unlock`, `lock`. |
+| `gg vault` | Done | `add`, `list`, `edit` (incl. `--enable`/`--disable`, base URL, custom headers), `test` (validity + latency), `rotate`, `remove`, `unlock`, `lock`. |
 | `gg trust` *(extra)* | Done | `status`, `add`, `remove`, `list` (beyond FSD list; supports Restricted Mode). |
 
-### 3.4 CLI Startup Flags (FSD §3.2 — 27 flags)
+### 3.4 CLI Startup Flags (FSD §3.2)
+
+> The FSD §3.2 heading says "All 27 `gg` Command-Line Startup Flags"; its table has 27 rows but several rows group flags (`--output-format`/`--input-format`, `--connect-host`/`--ssh-host`, `--server`/`--no-server`, `--project`/`--new-project`/`--log-file`), so 31 individual flags are specified. Rows below mirror the FSD table.
 
 | Flag | Status | Notes |
 | :--- | :--- | :--- |
 | `--mode` | To do | Not accepted/implemented. |
-| `--model` | Done | Profile ID, `auto` (default); `orchestrator` rejected as unsupported. |
+| `--model` | On it | Profile ID and `auto` (default) work; FSD's third allowed value `orchestrator` is rejected as unsupported (PRD-MOD-005 not started). |
 | `--effort` | To do | Uses profile thinking defaults only. |
 | `--thinking-budget` | To do | Uses profile config only. |
 | `--context-size` | Done | 0 = model profile; merged over settings/env. |
@@ -192,10 +198,14 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `GG_LOCAL_MAX_CONCURRENCY` | To do | `AgentOptions.LocalMaxConcurrency` exists; env not wired. |
 | `GG_OTEL_EXPORTER_OTLP_ENDPOINT` | To do | OTLP export not implemented. |
 | `GG_CLI_GRAPHICS`, `GG_CLI_OSC94`, `GG_CLI_MAC_OPTION_AS_ALT`, `GG_DISABLE_AUTO_UPDATE` | To do | No TUI/updater yet. |
+| `GG_UPDATE_URL` | To do | FSD §9.1 enterprise update-feed override; no updater yet (PRD-LIFE-002). |
 | `GG_MIC`, `GG_PYTHON`, `GG_REMOTE_RELAY_URL`, `CRON_TZ`, `HTTPS_PROXY`, `NO_PROXY`, `EDITOR` | To do | Not implemented. |
+| `GG_LS_ADDRESS`, `GG_CSRF_TOKEN`, `GG_CONVERSATION_ID`, `GG_PROJECT_ID` | To do | FSD §1.2 shell env injected into sandboxed tools; `gg server run` generates the CSRF token but nothing consumes or injects these variables yet. |
 
-### 3.6 Slash Commands (FSD §4 — catalog of 57 commands)
+### 3.6 Slash Commands (FSD §4)
 
+> The FSD §4 heading says "All 57 Commands" but its table expands to **58** distinct slash commands (rows group aliases/variants); every command is tracked below.
+>
 > No slash-command runtime exists yet: in `gg -p` a leading `/` prompt is always passed literally. Rows marked **On it** have underlying daemon/CLI primitives that the slash command would front, but the command itself is not wired.
 
 | Slash command | Status | Notes |
@@ -267,18 +277,19 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | :--- | :--- | :--- |
 | Preferences: General / Appearance / Voice & Shortcuts & Alerts | To do | Desktop UI not started. |
 | Agent: Local Vault & Providers | To do | Vault backend exists; UI cards pending. |
-| Agent: Model Registry (`models.json`) | To do | Registry backend exists; UI editor drawer pending. |
+| Agent: Models & Parameters (`models.json`) | To do | Registry backend exists; UI editor drawer pending. |
 | Agent: Local Runtimes & Offline | To do | Partial backend (local adapters, offline gate, governor); UI manager pending. |
 | Agent: Router, Context & Cost (Auto slots, Compaction, Spend Guards) | To do | Backend for Auto slots + compaction exists; settings UI + spend caps pending. |
 | Agent: Checkpoints & Blame | To do | Checkpoint engine exists; Agent Blame not started; settings UI pending. |
 | Agent: Permissions & Browser | To do | Permission engine backend exists; UI + browser pending. |
 | System: Remote Control & SSH / OTLP | To do | Not started. |
+| Sidebar extras: `Projects > <name>`, `Report Issue / Logs` footer | To do | Part of Settings modal (FSD §5.1, CMP-17 #2). |
 
 #### §5.2 CLI `~/.gandhi-gravity/cli/settings.json` Keys
 
 | Keys | Status | Notes |
 | :--- | :--- | :--- |
-| `permissions` | Done | Read by permission engine (deny/ask/allow rules). No `/permissions` writer yet. |
+| `permissions` | On it | **Path mismatch vs FSD §5.2:** the permission engine reads global deny/ask/allow rules from `~/.gandhi-gravity/config/settings.json` (`packages/daemon/permissions.go`), not from `~/.gandhi-gravity/cli/settings.json` where FSD §5.2 places this key. No `/permissions` writer yet; reconcile code (or FSD) before marking Done. |
 | `trustedWorkspaces` | Done | Read/written by `gg trust` (atomic 0600, preserves other keys). |
 | `contextCeiling`, `compactionMode`, `compactionThresholdPct`, `compactionModel`, `maxRuleBytes` | Done | Read by `daemon.OpenCLISettings`; consumed by agent/CLI. |
 | `model`, `agentMode`, `toolPermission`, `artifactReviewPolicy`, `enableTerminalSandbox`, `allowNonWorkspaceAccess`, `shell`, `offlineMode`, `sandboxProxy` | To do | Not read from settings yet (equivalent CLI flags where noted: `--shell`, `--offline`, `--sandbox`). |
@@ -337,7 +348,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | §7.4 `/review` pipeline (targets `--branch`/`--stack`/PR/path, `--fix`, finding schema) | To do | Not started. |
 | §7.4 `/security-review` pipeline (taint analysis, CWE/OWASP, scope footer, `--fix`) | To do | Not started. |
 | Built-in subagents (`self`, `research`, `browser`, `image-generator`) | To do | Not started. |
-| `Auto` router complexity selection (<5 ms) | Done | Keyword/length heuristic; no `openrouter/auto` delegation; does not yet consider transcript token length/tool/diff presence beyond prompt text. |
+| `Auto` router complexity selection (<5 ms) | On it | Keyword/length prompt heuristic in `<5ms`; missing FSD §7.5 inputs (token length, slash command, tool/diff presence, error stack traces) and `openrouter/auto` delegation. |
 | `Orchestrator` (planner/executor pairing + escalation) | To do | Explicitly unsupported today. |
 | Local GPU Concurrency Queue Governor | Done | Process-wide default limit 1 (`LocalMaxConcurrency` option, cap 32); settings/env wiring pending. |
 | `/swarm`, `/boost`, `/teamwork`, `/run-workflow` | To do | Not started. |
@@ -358,7 +369,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | Component | Status | Notes |
 | :--- | :--- | :--- |
 | §9.1 Signed auto-updater (`Ed25519` manifest, `Restart to update`) | To do | Not started. |
-| §9.2 Unified local filesystem & log path map | On it | Implemented paths: `~/.gandhi-gravity/vault.enc`, `data/conversations.sqlite`, `data/cost_ledger.sqlite`, `data/checkpoints/<project>/`, `data/brain/<id>/`, `config/models.json`, `config/AGENTS.md`/`GANDHI.md` (read), `cli/settings.json`, `cli/daemon/server.json`+`server.log`. Missing: sidecars, CLI logs, themes, keybindings, artifacts beyond dir lifecycle, restoration maps. |
+| §9.2 Unified local filesystem & log path map | On it | Implemented paths: `~/.gandhi-gravity/vault.enc`, `data/conversations.sqlite`, `data/cost_ledger.sqlite`, `data/checkpoints/<project>/`, `data/brain/<id>/` + transcript, `config/models.json`, `config/AGENTS.md`/`GANDHI.md` (read), `cli/settings.json`, `cli/daemon/server.json`+`server.log`. Missing: `config/config.json`, `mcp_config.json`, `hooks.json`, `skills/`/`rules/`/`agents/`/`plugins/`, `data/blame/provenance.sqlite`, `data/sidecar_data/<id>/`, `cli/keybindings.json`, `cli/themes/`, `cli/cli.log`, `cli/log/acp-*.log`, `cli/cache/CHANGELOG.md`, OS native logs (`~/Library/Logs/GandhiGravity/`, `%APPDATA%\GandhiGravity\logs\`, `~/.local/state/gandhi-gravity/logs/`), artifacts beyond dir lifecycle, restoration maps, SSH remote `~/.gandhi-gravity-server/`. |
 | §9.3 Network egress footprint (zero mandatory cloud calls, loopback only) | Done | Local-first/offline behavior enforced; no telemetry calls; provider adapters only on explicit turns; `--offline` blocks non-local providers. |
 | §10 Python SDK (`gandhi-gravity`) | To do | Not started. |
 
@@ -372,7 +383,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 | Component | Status | Notes |
 | :--- | :--- | :--- |
-| Semantic token system (`background`, `foreground`, `sidebar`, `card`, `cardBorder`, `primary`, `primaryForeground`, `codeForeground`, `link`, `success`, `warning`, `error`, `homeGlow`, wallpapers) + WCAG AA contrast | To do | No theme engine or `themes/<id>.json` loader yet. |
+| Semantic token system (`background`, `foreground`, `sidebar`, `sidebarStrong`, `card`, `cardBorder`, `cardBorderStrong`, `primary`, `primaryForeground`, `codeForeground`, `bg-muted`, `link`, `success`, `warning`, `error`, `homeGlow`, `wallpapers` (`home`, `chat`, `chatColumn`)) + WCAG AA contrast | To do | No theme engine or `themes/<id>.json` loader yet. |
 | Design system styling (obsidian palette, typography, spacing, elevation, shapes, motion, voice/content) | To do | Reference spec only until UI starts. |
 
 ### 4.2 Canonical Components (`CMP-01` – `CMP-18`)
@@ -438,13 +449,64 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 
 ---
 
-## 5. What to Pick Next
+## 5. Next Steps, Testing Today & MVP Milestones
 
-Planned order lives in `docs/IMPLEMENTATION.md` §4. Current front of the queue:
+Timing is stated as slice counts and test gates, not calendar dates — the repo has no velocity history to project dates from. Planned order is mirrored in `docs/IMPLEMENTATION.md` §4.
 
-1. **PRD-OSS-005** — spend circuit breakers (`spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume).
-2. Remaining CLI surfaces: `gg acp`, TUI/Agent View, `gg blame`, `gg local`, `gg mcp`, `gg plugin`, `gg relay`/`remote-control`.
-3. Finish partial daemon gaps where needed by upcoming features: Unix sandbox live verification, Restricted Mode gating for workspace configs, settings read/write wiring (`localMaxConcurrency`, `checkpoints`, `shell`, `offlineMode`), `gg server` tool env injection.
-4. TypeScript side: theme tokens + `CMP-01..18`, `MNU-01..27`, Desktop shell, Remote Control web client.
+### 5.1 What you can test today (headless CLI alpha)
+
+Yes, today — through the terminal, without a TUI or any UI:
+* `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing, `--offline`, checkpoints, `--context-size`, `--auto-compact`, `--print-timeout`, `-c`/`--conversation` resume, text or `--output-format json`.
+* Management commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`.
+
+Not testable by a user yet: interactive TUI / slash commands, spend caps, Desktop App / Remote Control Web UI, review/security-review workflows, Agent Blame, multi-agent, browser, voice/remote.
+
+### 5.2 Immediate next slice
+
+**A1 — PRD-OSS-005 Spend circuit breakers** (front of queue):
+* Load `spendCaps.{perTurnUsd, perSessionUsd, dailyUsd}` from `cli/settings.json` (FSD §5.2), `--max-spend`, `GG_MAX_SPEND_USD`; add the PRD's per-conversation/rolling 24h/monthly scopes and token-ceiling option (spec stores USD keys under `spendCaps`; extend schema per PRD).
+* Check before a turn is enqueued/run (`Agent.RunTurn`), pause cleanly with resume/adjust-cap state (never destructive failure), soft warning threshold before hard pause.
+* Tests: caps off by default, each scope triggers/pauses, resume clears, ledger totals include past sessions for daily, secrets scan.
+
+### 5.3 Roadmap to CLI MVP (ordered slices)
+
+**CLI MVP definition:** a user can run `gg` from a terminal as their daily driver for the core loop: connect BYOK or local models, use `Auto` routing, run agent turns with tools under permissions + OS sandbox, control context/compaction and spend caps, resume/fork/compact conversations, 5-mode checkpoints from CLI, Agent Blame, `/review` + `/security-review`, TUI slash commands, and headless/ACP integration. Excludes post-MVP surfaces in §5.5.
+
+| Step | Slice | Spec refs | Depends on |
+| :--- | :--- | :--- | :--- |
+| **A1** | Spend circuit breakers | PRD-OSS-005, FSD §3.2/§5.2 | — (next) |
+| **A2** | Finish context/compaction/router gaps: interactive `Ask` choices (Compact Now / Summarize Partial Range / Continue), summary usage in ledger + `state.summary`; Auto classifier FSD inputs + `openrouter/auto` delegation | PRD-MOD-003, PRD-MOD-004, FSD §7.5 | — |
+| **A3** | Settings + flags parity: reconcile `permissions` path (`cli/settings.json` per FSD §5.2), settings read/write for all §5.2 keys (`localMaxConcurrency`, `checkpoints`, `agentBlame`, `shell`, `offlineMode`, `model`, `agentMode`, `toolPermission`, …), startup flags `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--agent`, `--add-dir`, `--project`/`--new-project`/`--log-file`, `--server`/`--no-server`, `stream-json` formats | FSD §3.2, §5.2 | — |
+| **A4** | Daemon/security gaps: `gg server` injection of `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` + attach; `DeleteConversation` orphan checkpoint cleanup; `gg local` discovery/status; Unix sandbox live verification (macOS/Linux hosts); real OS keyring verification; Restricted Mode gating as loaders land | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings |
+| **A5** | Agent Blame provenance backend + `gg blame` / `/blame` | PRD-CAP-012, FSD §3.1 `gg blame`, §7.3 | A4 (store/transcript) |
+| **A6** | `/review` & `/security-review` engines + finding schema + CLI rendering + `--fix` | PRD-CAP-011, FSD §7.4 | Agent runtime |
+| **A7** | Go TUI (inline + alt-screen), slash-command dispatcher, core slash commands (`/help`, `/model`, `/context`, `/compact`, `/cost`, `/vault`, `/resume`, `/rewind`, `/rename`, `/clear`, `/exit`, `/permissions`, `/diff`, `/plan`), `gg acp` stdio server, `gg help <subcommand>` forwarding | PRD-CAP-020, FSD §3.1/§4/§6.2, §1.1 | A1–A6 |
+
+**CLI MVP test gate (after A7, ~7 slices from now):** a user installs/builds `gg`, unlocks the vault, adds a key or local runtime, runs one headless CI prompt and one interactive TUI session exercising Auto routing, tools + approval, sandbox, context/spend controls, 5-mode rewind, `/review`, `/security-review`, Agent Blame, and `gg acp`. Beyond this point the CLI is "MVP testable"; slices A1–A3 are each independently user-testable as they land (spend caps at A1 is the first new user-facing CLI capability).
+
+### 5.4 Roadmap to UI MVP (ordered slices)
+
+**UI MVP definition:** a user can open the Desktop App or the bundled Remote Control Web Client, onboard with zero accounts, add a vault key or detect a local runtime, run conversations in both layouts (hot-swap), see `Auto ->` attribution and cost/context rings, control spend/compaction, use the 5-mode checkpoint picker, see approvals, manage Settings (vault, models, runtimes, router/context/cost, checkpoints/blame, permissions), and use the side panel for diff/review/blame/files/artifacts — sharing the store live with the CLI through `gg server`. Excludes browser/swarm/voice/plugins/automations/generative UI (post-MVP, §5.5).
+
+| Step | Slice | Spec refs | Depends on |
+| :--- | :--- | :--- | :--- |
+| **B1** | Scaffold `packages/ui`: theme engine (`themes/<id>.json`, semantic tokens, wallpapers, WCAG AA checks), all 18 `CMP-*` + 27 `MNU-*` primitives with component tests | Stitch §1–§3, design system | — (can start in parallel with A-series) |
+| **B2** | `packages/desktop` shell + `packages/web-remote` static client; TypeScript proto bindings; Connect `ConversationService` client with CSRF bootstrap from `gg server` | PRD-CAP-001, FSD §1.2, §9.2 | A4 (server env/attach), B1 |
+| **B3** | Onboarding (local runtime detection / add vault key / skip; layout picker) + core conversation workspace: dual layouts with live hot-swap, sidebar/history, composer with context + PAYG ring, `Auto` badge + cost receipt, compaction/spend banners, 5-mode checkpoint modal/menu, approval cards, permission preset, zero-loss drafts, locked titles | PRD-LIFE-001, PRD-CAP-002, PRD-CAP-003, PRD-MOD-001/003/004, PRD-OSS-005, FSD §2.1, Stitch CMP-01/02/06/07/08/09/10/17/18, MNU-03/04/05/07/09/10/11/12/13/14/26 | A1–A3, B2 |
+| **B4** | Settings catalog (two-pane modal, `CMP-15` cards/tables): Vault & Providers, Models & Parameters, Local Runtimes + hardware badges, Router/Context/Cost, Checkpoints & Blame, Permissions & Browser, Remote Control & SSH/OTLP, Projects / Report Issue footer | FSD §5.1, Stitch CMP-15, CMP-17 #1/#2/#4, MNU-12/14 | B3 |
+| **B5** | Side panel MVP: Review diff + `/review` & `/security-review` finding cards, Agent Blame gutter + popover, Files/Folders tree + micro-editor, Artifact reader/outline, selection/comment toolbar, remote web client parity + keyboard shortcuts | PRD-CAP-008, PRD-CAP-010–012, FSD §6.1, Stitch CMP-11/12/17#7#8/18, MNU-18/19/27 | A5, A6, B3 |
+
+**UI MVP test gate (after B5):** launch the Desktop App or open the bundled web client in a browser; onboard without an account; chat in both layouts; confirm context ring, spend-cap pause banner, 5-mode rewind with diff preview, settings edits, review/blame side panel, and a conversation started in the UI resuming in `gg -c` (and vice versa). UI MVP starts in earnest after the CLI core (B1 can begin earlier; testable desktop UI expected roughly 5 UI slices after the CLI MVP gate, subject to B1 progress in parallel).
+
+### 5.5 Post-MVP backlog (remaining specs, not in either MVP)
+
+* **Multi-agent & workflows:** `/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`, `/grill-me`, `/learn`, subagents, `Orchestrator` (PRD-CAP-017, PRD-MOD-005).
+* **Remote & connectivity:** outbound E2EE Remote Control, `gg relay`, `gg remote-control`, pairing (`packages/relay`), SSH provisioning, WSL mode, `--remote-control`/`--connect-host`/`--ssh-host` (PRD-CAP-019/020, FSD §1.5/§2.3).
+* **Browser, voice, multimodal:** built-in Chromium + browser subagent, web search/image/voice adapters, `gg mic-serve` (PRD-CAP-015/016, PRD-MOD-006, PRD-CAP-021's search tool).
+* **Customization ecosystem:** `gg mcp`, `gg plugin`, `gg agents`, skills/rules/plugins/hooks/MCP Apps/marketplaces/importers, themes (PRD-CAP-021, FSD §8).
+* **Automations & generative UI:** `/schedule`, `/automation` cron sidecars, `/generative_ui`, plan gates/comments (PRD-CAP-018/009/008).
+* **Conversation UX extras:** `/fork` + worktree fork, split panes, `/btw` side questions (PRD-CAP-007/006).
+* **Lifecycle & governance:** signed auto-updater + `gg update`/`gg install`/`gg changelog`, OTLP exporter, `admin_settings.json` remaining policy fields, CI/reproducible builds (PRD-LIFE-002, PRD-OSS-006, PRD-GOV-001, PRD-OSS-001).
+* **Surfaces:** Standalone IDE + VS Code/ACP extensions, Python SDK, Remote Control web parity extras, accessibility/RTL polish (PRD-CAP-014, FSD §10, PRD-NFR-001).
 
 **Do not duplicate work already recorded as Done** — read the matching section in `docs/IMPLEMENTATION.md` first for invariants and `shortcut:` notes.
