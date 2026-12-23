@@ -68,6 +68,8 @@ type ToolExecutorOptions struct {
 	Sandbox       *Sandbox
 	Now           func() time.Time
 	PlanOnly      bool // session mode "plan": deny all mutating tools
+	// ExtraWorkspaceRoots are additional directories mounted by --add-dir.
+	ExtraWorkspaceRoots []string
 }
 
 // ToolExecutor runs built-in tools gated by the permission engine and optional
@@ -81,6 +83,7 @@ type ToolExecutor struct {
 	sandbox       *Sandbox
 	now           func() time.Time
 	planOnly      bool
+	extraRoots    []string
 }
 
 func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
@@ -103,6 +106,18 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 	if now == nil {
 		now = time.Now
 	}
+	var extraRoots []string
+	for _, raw := range opts.ExtraWorkspaceRoots {
+		r := strings.TrimSpace(raw)
+		if r == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(r)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: resolve extra root: %w", err)
+		}
+		extraRoots = append(extraRoots, resolveSymlinksBestEffort(absRoot))
+	}
 	return &ToolExecutor{
 		workspace:     resolveSymlinksBestEffort(abs),
 		permissions:   opts.Permissions,
@@ -112,6 +127,7 @@ func NewToolExecutor(opts ToolExecutorOptions) (*ToolExecutor, error) {
 		sandbox:       opts.Sandbox,
 		now:           now,
 		planOnly:      opts.PlanOnly,
+		extraRoots:    extraRoots,
 	}, nil
 }
 

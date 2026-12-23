@@ -165,14 +165,14 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `--auto-compact` | Done | `<50-95>%` \| `ask` \| `off`; merged over settings/env. |
 | `--max-spend` | Done | USD float; ephemeral session-cap override of `spendCaps.perSessionUsd` (0 disables the session cap for the run); invalid/negative exits 2. |
 | `--offline` | Done | Blocks non-local providers; env `GG_OFFLINE=1` too. |
-| `--agent` | To do | Not started. |
-| `--add-dir` | To do | Not started. |
+| `--agent` | Done | Loads custom `.md` persona from `<workspace>/.agents/agents/<name>.md` (only when trusted) or `~/.gandhi-gravity/config/agents/<name>.md`; prepended to system prompt; invalid names exit 2. |
+| `--add-dir` | Done | Repeatable existing-directory mounts added to the permission/tool workspace boundary (relative file rules match inside roots; `run_command` cwd allowed in roots). `shortcut:` OS sandbox does not bind extra roots yet. |
 | `-c`, `--continue` | Done | Resumes most recent conversation; mutually exclusive with `--conversation`. |
 | `--conversation` | Done | Continue by ID. |
 | `-i`, `--prompt-interactive` | To do | No TUI yet. |
 | `-p`, `--print`, `--prompt` | Done | Headless single prompt. |
-| `--output-format` | On it | `text` and `json` done; `stream-json` rejected as not implemented. |
-| `--input-format` | On it | `text` only; `json`/`stream-json` rejected. |
+| `--output-format` | Done | `text`, `json`, and `stream-json` (NDJSON `system/init` + `result` events emitted after the turn; `shortcut:` no token-level streaming). |
+| `--input-format` | On it | `text` only; `json`/`stream-json` still rejected (moved to A4). |
 | `--json-schema` | Done | Inline schema prompts for JSON-only reply and validates it (`type`, `enum`, `const`, `required`, `properties`, `additionalProperties:false`, `items`, numeric/length bounds; `shortcut:` common subset, no `$ref`/`oneOf`). Mismatch exits 1, bad schema exits 2. |
 | `--print-timeout` | Done | Whole-turn timeout. |
 | `--disable-slash-commands` | On it | Flag accepted; slash runtime not implemented so leading `/` is always literal. |
@@ -182,8 +182,8 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | `--dangerously-skip-permissions` | Done | Approves `Ask` only; `Deny`/errors still block. |
 | `--remote-control` | To do | Not started. |
 | `--connect-host` / `--ssh-host` | To do | Not started. |
-| `--server` / `--no-server` | To do | Daemon attachment mode not implemented. |
-| `--project` / `--new-project` / `--log-file` | On it | `--project <id>` validates/binds a project; `--new-project` creates a project from the workspace and binds new conversations; `--log-file` not implemented. |
+| `--server` / `--no-server` | On it | `--no-server` accepted (embedded standalone is the only mode); `--server` attach still rejected as not implemented (A4 daemon attach). Mutually exclusive. |
+| `--project` / `--new-project` / `--log-file` | Done | `--project <id>` validates/binds a project; `--new-project` creates/workspace project and binds new conversations; `--log-file` appends timestamped OK/ERROR run summaries (no prompt/secrets). |
 
 ### 3.5 Environment Variables (FSD §3.3)
 
@@ -360,7 +360,7 @@ When finishing a slice: update this file's affected rows **and** add an entry to
 | :--- | :--- | :--- |
 | `Deny > Ask > Allow` permission engine (admin/global/project/shared + hardening) | Done | See PRD-SEC-001. |
 | OS kernel sandboxes (Seatbelt / bubblewrap / AppContainer) | On it | Windows AppContainer live-tested; Unix backends compile-checked + profile-arg unit tests only. |
-| Workspace Trust / Restricted Mode gating | On it | Gates `.agents` permission rule files only. `mcp_config.json`, `hooks.json`, custom agents, workflows, plugin binaries, repo env vars not loaded/gated yet. |
+| Workspace Trust / Restricted Mode gating | On it | Gates workspace `.agents` permission rule files and workspace custom agent personas (`--agent`). `mcp_config.json`, `hooks.json`, Python workflows, plugin binaries, repo env vars not loaded/gated yet. |
 | 5-tier customizations & pinned `always_on` rules | On it | Pinned global `AGENTS.md`/`GANDHI.md` rules loading + `maxRuleBytes` cap done. Workspace rules/tiers, skills, plugins, hooks, MCP, JSONC themes, marketplaces not started. |
 | Self-hosted team policy (`admin_settings.json`) | On it | Permission ceiling enforced; allowed base URLs, sandbox requirement, MCP allowlists, relay URL not implemented. |
 
@@ -456,16 +456,17 @@ Timing is stated as slice counts and test gates, not calendar dates — the repo
 ### 5.1 What you can test today (headless CLI alpha)
 
 Yes, today — through the terminal, without a TUI or any UI:
-* `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing with FSD §7.5 complexity inputs, `--offline`, checkpoints, `--context-size`, `--auto-compact` (interactive Ask choices on a TTY), spend caps (`spendCaps` in settings, `--max-spend`, `GG_MAX_SPEND_USD`), `--print-timeout`, `-c`/`--conversation` resume, text or `--output-format json` (incl. `spendWarnings`).
+* `gg -p "<prompt>"` end-to-end turns with tools (`read_file`, `write_file`, `edit_file`, `run_command`), permission engine, optional `--sandbox`, configurable `--shell`, `--model`/`auto` routing with FSD §7.5 complexity inputs, `--offline`, checkpoints, `--context-size`, `--auto-compact` (interactive Ask choices on a TTY), spend caps (`spendCaps` in settings, `--max-spend`, `GG_MAX_SPEND_USD`), `--print-timeout`, `-c`/`--conversation` resume, text/`json`/`stream-json` output (incl. `spendWarnings`), `--mode`/`--effort`/`--thinking-budget`, `--settings` override, `--json-schema`, `--agent`, `--add-dir`, `--log-file`, `--project`/`--new-project`, `--no-server`.
 * Management commands: `gg vault`, `gg models`, `gg cost` (`usage`), `gg checkpoints`, `gg conversations`, `gg trust`, `gg server`.
 
 Not testable by a user yet: interactive TUI / slash commands, spend-cap pause banner UI, Desktop App / Remote Control Web UI, review/security-review workflows, Agent Blame, multi-agent, browser, voice/remote.
 
 ### 5.2 Immediate next slice
 
-**A1** (committed `2888477`), **A2** (committed `ef09f97`), and the main **A3** settings/flags parity work (working tree) are implemented. **Next: A3 remainder**:
-* Remaining startup flags: `--agent`, `--add-dir` (multi-root workspace boundary), `--log-file`, `--server`/`--no-server` attach, `stream-json` input/output formats.
-* Enforce reserved settings keys when their backends land: `artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`; wire `GG_LOCAL_MAX_CONCURRENCY`; make `gg checkpoints` honor `checkpoints` settings.
+**A1** (`2888477`), **A2** (`ef09f97`), and **A3** (`e043bc2` + this slice) are implemented. **Next: A4 — daemon/security gaps**:
+* `gg server` attachment (`--server` flag) and child-env injection of `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID`.
+* `DeleteConversation` orphan shadow-checkpoint cleanup; `gg local` discovery/status; Unix sandbox live verification; real OS keyring verification; Restricted Mode gating for workspace configs as loaders land.
+* Deferred A3 leftovers: `--input-format json|stream-json`, `GG_LOCAL_MAX_CONCURRENCY`, reserved settings-key enforcement (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`), `gg checkpoints` reading `checkpoints` settings, sandbox binding for `--add-dir`.
 
 ### 5.3 Roadmap to CLI MVP (ordered slices)
 
@@ -473,9 +474,9 @@ Not testable by a user yet: interactive TUI / slash commands, spend-cap pause ba
 
 | Step | Slice | Spec refs | Depends on |
 | :--- | :--- | :--- | :--- |
-| **A1** | Spend circuit breakers (USD caps, 80% warnings, clean pause/resume; monthly/token ceilings + banner open) | PRD-OSS-005, FSD §3.2/§5.2 | — implemented (working tree) |
+| **A1** | Spend circuit breakers (USD caps, 80% warnings, clean pause/resume; monthly/token ceilings + banner open) | PRD-OSS-005, FSD §3.2/§5.2 | — done (`2888477`) |
 | **A2** | Finish context/compaction/router gaps: Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation (committed `ef09f97`; `/compact` slash waits on A7) | PRD-MOD-003, PRD-MOD-004, FSD §7.5 | — implemented |
-| **A3** | Settings + flags parity (working tree): permissions path fixed to `cli/settings.json`; wired `model`, `agentMode`/`--mode`, `toolPermission`, `enableTerminalSandbox`, `shell`, `offlineMode`, `localMaxConcurrency`, `checkpoints`; flags `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--project`/`--new-project`. **Remaining:** `--agent`, `--add-dir`, `--log-file`, `--server`/`--no-server`, `stream-json`; enforce reserved keys when backends land | FSD §3.2, §5.2 | — in progress |
+| **A3** | Settings + flags parity: permissions path, wired settings keys, `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--project`/`--new-project`/`--log-file`, `--agent`, `--add-dir`, `--output-format stream-json`, `--no-server` (implemented; `--server` attach/input formats and reserved-key enforcement moved to A4/backends) | FSD §3.2, §5.2 | — implemented |
 | **A4** | Daemon/security gaps: `gg server` injection of `GG_LS_ADDRESS`/`GG_CSRF_TOKEN`/`GG_CONVERSATION_ID`/`GG_PROJECT_ID` + attach; `DeleteConversation` orphan checkpoint cleanup; `gg local` discovery/status; Unix sandbox live verification (macOS/Linux hosts); real OS keyring verification; Restricted Mode gating as loaders land | PRD-CAP-001, PRD-SEC-002, PRD-MOD-002, FSD §1.2, §3.1 | A3 for settings |
 | **A5** | Agent Blame provenance backend + `gg blame` / `/blame` | PRD-CAP-012, FSD §3.1 `gg blame`, §7.3 | A4 (store/transcript) |
 | **A6** | `/review` & `/security-review` engines + finding schema + CLI rendering + `--fix` | PRD-CAP-011, FSD §7.4 | Agent runtime |

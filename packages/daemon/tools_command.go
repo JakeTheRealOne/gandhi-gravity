@@ -155,8 +155,15 @@ func (e *ToolExecutor) workspaceCwd(dir string) (string, error) {
 		return "", fmt.Errorf("%w: invalid cwd", ErrInvalidInput)
 	}
 	resolved := resolveSymlinksBestEffort(abs)
-	rel, err := filepath.Rel(e.workspace, resolved)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	inside := false
+	for _, root := range append([]string{e.workspace}, e.extraRoots...) {
+		rel, err := filepath.Rel(root, resolved)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			inside = true
+			break
+		}
+	}
+	if !inside {
 		return "", fmt.Errorf("%w: cwd must stay inside the workspace", ErrInvalidInput)
 	}
 	info, err := os.Stat(resolved)

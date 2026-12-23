@@ -385,10 +385,10 @@ This file records what has actually been implemented, the decisions behind it, a
 * `docs/IMPLEMENTATION.md` stale "deferred" lists updated to show what landed in later slices.
 
 **Open spec/implementation discrepancies (tracked in `STATUS.md`, not fixed here):**
-* FSD §5.2 places `permissions` in `~/.gandhi-gravity/cli/settings.json`; `packages/daemon/permissions.go` reads global rules from `~/.gandhi-gravity/config/settings.json`. Decide which side moves in slice A3.
+* ~~FSD §5.2 places `permissions` in `~/.gandhi-gravity/cli/settings.json`; `packages/daemon/permissions.go` reads global rules from `~/.gandhi-gravity/config/settings.json`.~~ Resolved in A3: code now reads `cli/settings.json`.
 * FSD heading counts are internally inconsistent with their own tables ("19" subcommands vs 20 rows; "57" slash commands vs 58; "27" flags vs 31 distinct flag names) — `STATUS.md` tracks the table rows verbatim.
 
-### PRD-OSS-005 — Local Spend Circuit Breakers (2026-12-23, working tree, not yet committed)
+### PRD-OSS-005 — Local Spend Circuit Breakers (2026-12-23, commit `2888477`)
 
 **Shipped:**
 * `packages/daemon/settings.go` — `SpendCaps{PerTurnUSD, PerSessionUSD, DailyUSD}` (`spendCaps.perTurnUsd/perSessionUsd/dailyUsd`), `SpendWarningPct = 80`, `Validate()`; loaded/validated from `cli/settings.json`.
@@ -415,7 +415,7 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; `go test -count=1 ./packages/vault/... ./packages/cli/... ./packages/daemon/...` pass; `CGO_ENABLED=1 go test -race -count=1 ./packages/daemon/... ./packages/cli/internal/agentcmd/...` pass. Live smoke with NeuralWatt key: first turn returned answer at $0.000021 with sub-cent cap; second turn paused `spend cap reached (perSessionUsd): $0.000020 used of $0.000001 cap` exit 1; resumed with `--max-spend 0.50` exit 0.
 
-### A2 — Compaction Ask Choices, Summary Ledger/State, Auto Classifier Contexts (2026-12-23, working tree)
+### A2 — Compaction Ask Choices, Summary Ledger/State, Auto Classifier Contexts (2026-12-23, commit `ef09f97`)
 
 **Shipped:**
 * `packages/daemon/summarizer.go` — `SummaryResult{Text, Usage, Provider, ModelID, Pricing, ReportedCostUSD}`, `SummarizeWithUsage` on `ChatSummarizer` and `ModelSummarizer` (`Summarize` kept as wrapper). `summarizeViaChat` returns usage with provider fallback to `profile.ProviderAdapter`.
@@ -444,7 +444,7 @@ This file records what has actually been implemented, the decisions behind it, a
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon`, `agentcmd`, `conversationscmd`. Live NeuralWatt check: `gg conversations compact` on a conversation added a second ledger entry (entries 1→2, cost $0.000063532→$0.00010782) and returned the summary.
 
-### A3 (partial) — Settings & Flags Parity (2026-12-23, working tree)
+### A3 (partial) — Settings & Flags Parity (2026-12-23, commit `e043bc2`)
 
 **Shipped:**
 * `packages/daemon/settings.go` — extended `CLISettings` with `agentMode`, `toolPermission`, `artifactReviewPolicy`, `enableTerminalSandbox`, `allowNonWorkspaceAccess`, `shell`, `offlineMode`, `model`, `localMaxConcurrency` (`0-32`), `orchestrator{planner,executor}`, `checkpoints{enabled,maxCount,retentionDays}` (enabled defaults true), `agentBlame{enabled,gitNotes}`, `sandboxProxy`; `Validate()` enforces enums/ranges/whitespace/control chars (bad type → `ErrCorrupt`, bad value → `ErrInvalidInput`).
@@ -468,6 +468,22 @@ This file records what has actually been implemented, the decisions behind it, a
 * `GG_LOCAL_MAX_CONCURRENCY` env; `gg checkpoints`/`gg conversations compact` don't read `checkpoints` settings yet; settings writer / `/config` slash; TUI settings keys; permission key writer.
 
 **Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon` and `agentcmd`. Live NeuralWatt: `--json-schema` enforced JSON reply (`{"status":"ok"}`, exit 0); `--effort high --settings '{"checkpoints":{"enabled":false}}'` turn succeeded.
+
+### A3 remainder — Agent Personas, Add-Dir, Log File, Stream-JSON Output (2026-12-23)
+
+**Shipped:**
+* `packages/cli/internal/agentcmd/agent.go`:
+  * `--agent <name>`: validates `[A-Za-z0-9_-]{1,64}`, loads `<workspace>/.agents/agents/<name>.md` only when the workspace is trusted, else `~/.gandhi-gravity/config/agents/<name>.md`; ≤64 KiB UTF-8, prepended to `SystemPrompt` (with schema instruction). Missing/invalid exits 1/2.
+  * `--add-dir <path>` (repeatable): existing directories resolved to abs paths, passed as `ExtraWorkspaceRoots` to `PermissionEngine` and `ToolExecutor`; relative file rules also match inside extra roots and `run_command` cwd may target them. `shortcut:` OS sandbox (`--sandbox`) does not bind extra roots yet, so sandboxed commands cannot access them.
+  * `--log-file <path>`: appends one line per run (`OK model=... conversation=... cost=... tokens in/out` or `ERROR ...`) with dir 0700/file 0600; prompts and secrets never logged.
+  * `--no-server` accepted as no-op (embedded standalone is the only mode); `--server` still exits 2 "not implemented" (daemon attach A4).
+  * `--output-format stream-json`: emits NDJSON `{"type":"system","subtype":"init",...}` then `{"type":"result","subtype":"success","result":<TurnResult+flags>}` after the turn (`shortcut:` no token-level streaming; errors still exit 1 on stderr).
+* `packages/daemon/permissions.go`, `tools.go`, `tools_command.go` — `ExtraWorkspaceRoots` canonicalization, relative-rule matching inside mounted roots, root-aware command cwd.
+* Tests: `agentcmd` `TestHeadlessA3Remainder` (stream-json events, log OK/ERROR without secrets, global agent prompt + missing agent, add-dir validation/run, --server errors no-server no-op); `daemon` `TestExtraWorkspaceRootsPermissionAndTools`.
+
+**Verification:** `gofmt -l packages` clean; `go vet` clean; full `go test` passes; `CGO_ENABLED=1 go test -race` passes for `daemon` and `agentcmd`.
+
+**Remaining (tracked in STATUS):** `--server` attach, `--input-format json|stream-json`, `GG_LOCAL_MAX_CONCURRENCY`, enforcing reserved settings keys (`artifactReviewPolicy`, `allowNonWorkspaceAccess`, `sandboxProxy`, `orchestrator`, `agentBlame`), `gg checkpoints` honoring `checkpoints` settings, sandbox binding for `--add-dir`, settings writer/`/config`.
 
 ---
 
@@ -510,8 +526,8 @@ Verified on `dev` at commit `6b0b429` (Go 1.27.5, Git 2.47.1, Windows 11 with gc
 10. ~~Context/compaction policy + pinned global rules (PRD-MOD-003)~~ — done (`d13b966`); interactive Ask prompt and `/compact` still deferred.
 11. ~~**A1:** PRD-OSS-005 spend circuit breakers — `spendCaps`, `--max-spend`, `GG_MAX_SPEND_USD`, clean pause/resume~~ — done (`2888477`); monthly/token ceilings + banner remain open.
 12. ~~**A2:** context/compaction/router gaps — Ask choices, summary usage in ledger + `state.summary`, Auto FSD §7.5 inputs + `openrouter/auto` slot delegation~~ — done (`ef09f97`; `/compact` slash waits on A7).
-13. **A3 (in progress, working tree):** settings + flags parity — done: permissions path, wired settings keys, `--mode`, `--effort`, `--thinking-budget`, `--settings`, `--json-schema`, `--project`/`--new-project`. Remaining: `--agent`, `--add-dir`, `--log-file`, `--server`/`--no-server`, `stream-json`; enforce reserved keys when backends land.
-14. **CLI MVP path:** A4 daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
+13. ~~**A3:** settings + flags parity~~ — done (`e043bc2` + 2026-12-23 A3 remainder commit); leftovers (`--server` attach, input formats, reserved-key enforcement, `GG_LOCAL_MAX_CONCURRENCY`, sandbox add-dir) moved to A4/backends.
+14. **Next (A4):** daemon/security gaps (`gg server` env injection, checkpoint cleanup, `gg local`, Unix sandbox/keyring verification) → A5 Agent Blame + `gg blame` → A6 `/review` + `/security-review` → A7 TUI + slash runtime + `gg acp` → **CLI MVP test gate**.
 15. **UI MVP path:** B1 `packages/ui` theme tokens + `CMP-01..18` / `MNU-01..27` (may start in parallel) → B2 `packages/desktop` + `packages/web-remote` wired to `gg server` → B3 onboarding + dual-layout conversation workspace → B4 Settings catalog → B5 side panel (review/blame/files/artifacts) → **UI MVP test gate**.
 16. **Post-MVP backlog:** multi-agent (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`, `/goal`), Remote Control/`gg relay`/SSH/WSL, browser/voice/multimodal, customization ecosystem (`gg mcp`, `gg plugin`, skills/hooks/marketplaces), automations, generative UI, `/fork` + split panes + `/btw`, auto-updater/OTLP/MDM policy/CI, Standalone IDE + extensions + Python SDK.
 

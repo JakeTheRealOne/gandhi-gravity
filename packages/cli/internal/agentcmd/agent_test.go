@@ -367,8 +367,10 @@ func TestHeadlessTimeoutOfflineAndArgErrors(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"stream json", []string{"-p", "hi", "--output-format", "stream-json"}, "not implemented"},
 		{"input json", []string{"-p", "hi", "--input-format", "json"}, "not implemented"},
+		{"server attach", []string{"-p", "hi", "--server"}, "not implemented"},
+		{"server conflict", []string{"-p", "hi", "--server", "--no-server"}, "mutually exclusive"},
+		{"bad agent name", []string{"-p", "hi", "--agent", "../evil"}, "invalid --agent"},
 		{"bad output format", []string{"-p", "hi", "--output-format", "xml"}, "invalid --output-format"},
 		{"missing prompt", []string{"--model", "openai/test-model"}, "-p requires a prompt"},
 		{"unknown flag", []string{"-p", "hi", "--nope"}, "flag provided but not defined"},
@@ -734,6 +736,77 @@ func TestHeadlessA3FlagsAndSettings(t *testing.T) {
 	}
 	if _, err := store.GetProject(conv.ProjectID); err != nil {
 		t.Fatalf("project missing: %v", err)
+	}
+	if strings.Contains(out+errOut, testSecret) {
+		t.Fatal("secret leaked")
+	}
+}
+
+func TestHeadlessA3Remainder(t *testing.T) {
+	env := setupHeadless(t)
+	// stream-json emits NDJSON init + result events.
+	code, out, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--output-format", "stream-json", "--no-server")
+	if code != 0 {
+		t.Fatalf("stream-json exit=%d stderr=%q", code, errOut)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("stream-json lines=%d out=%q", len(lines), out)
+	}
+	var initEv, resultEv map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &initEv); err != nil || initEv["type"] != "system" || initEv["model"] != "openai/test-model" {
+		t.Fatalf("init event=%v err=%v", initEv, err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &resultEv); err != nil || resultEv["type"] != "result" {
+		t.Fatalf("result event=%v err=%v", resultEv, err)
+	}
+	resObj, _ := resultEv["result"].(map[string]any)
+	if resObj == nil || resObj["text"] != "hello json" {
+		t.Fatalf("result payload=%v", resultEv)
+	}
+
+	// --log-file appends OK and ERROR summary lines without secrets.
+	logPath := filepath.Join(t.TempDir(), "logs", "run.log")
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--log-file", logPath); code != 0 {
+		t.Fatalf("log run exit=%d stderr=%q", code, errOut)
+	}
+	if code, _, _ := runHeadless(t, env.ws, "-p", "hi", "--model", "openai/test-model", "--log-file", logPath, "--settings", `{"offlineMode":true}`); code != 1 {
+		t.Fatalf("expected offline error with log")
+	}
+	logged, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(logged)
+	if !strings.Contains(text, " OK model=openai/test-model") || !strings.Contains(text, " ERROR ") {
+		t.Fatalf("log contents=%q", text)
+	}
+	if strings.Contains(text, testSecret) || strings.Contains(text, "hello") {
+		t.Fatalf("log leaked prompt or secret: %q", text)
+	}
+
+	// --agent reads global agent prompt; unknown agent fails.
+	agentsDir := filepath.Join(os.Getenv("HOME"), ".gandhi-gravity", "config", "agents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "tester.md"), []byte("You are tester."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--agent", "tester"); code != 0 || out != "hello json\n" {
+		t.Fatalf("agent run exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--agent", "missing"); code != 1 || !strings.Contains(errOut, "not found") {
+		t.Fatalf("missing agent exit=%d stderr=%q", code, errOut)
+	}
+
+	// --add-dir validates path and mounts the directory.
+	if code, _, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--add-dir", filepath.Join(t.TempDir(), "nope")); code != 2 || !strings.Contains(errOut, "not an existing directory") {
+		t.Fatalf("bad add-dir exit=%d stderr=%q", code, errOut)
+	}
+	extra := t.TempDir()
+	if code, out, errOut := runHeadless(t, env.ws, "-p", "hello", "--model", "openai/test-model", "--add-dir", extra); code != 0 || out != "hello json\n" {
+		t.Fatalf("add-dir run exit=%d out=%q stderr=%q", code, out, errOut)
 	}
 	if strings.Contains(out+errOut, testSecret) {
 		t.Fatal("secret leaked")

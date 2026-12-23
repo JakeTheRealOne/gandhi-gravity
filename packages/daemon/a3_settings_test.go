@@ -2,7 +2,11 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
@@ -69,4 +73,66 @@ func TestToolExecutorPlanOnlyBlocksMutatingTools(t *testing.T) {
 			t.Fatalf("%s result = %+v", name, res)
 		}
 	}
+}
+
+func TestExtraWorkspaceRootsPermissionAndTools(t *testing.T) {
+	ws := t.TempDir()
+	extra := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(extra, "src"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extra, "src", "a.txt"), []byte("extra-content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng, paths := newTestPermissionEngineWithRoots(t, ws, []string{extra})
+	writePermFile(t, paths.global, []string{"read_file(src/**)", "command(echo ok)"}, nil, nil)
+	d, err := eng.Evaluate(PermissionRequest{Action: "read_file", Target: filepath.Join(extra, "src", "a.txt")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Effect != PermissionAllow {
+		t.Fatalf("extra root relative rule decision = %+v", d)
+	}
+	ex, err := NewToolExecutor(ToolExecutorOptions{
+		Workspace: ws, Permissions: eng, ExtraWorkspaceRoots: []string{extra}, Shell: "auto",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := ex.Execute(context.Background(), ToolCall{ID: "1", Name: "read_file", Arguments: []byte(`{"path":` + quoteJSON(filepath.Join(extra, "src", "a.txt")) + `}`)})
+	if res.IsError || !strings.Contains(res.Output, "extra-content") {
+		t.Fatalf("read extra file result = %+v", res)
+	}
+	// run_command cwd may target the mounted root (unsandboxed).
+	cmdRes := ex.Execute(context.Background(), ToolCall{ID: "2", Name: "run_command", Arguments: []byte(`{"command":"echo ok","cwd":` + quoteJSON(extra) + `}`)})
+	if cmdRes.IsError || !strings.Contains(cmdRes.Output, "ok") {
+		t.Fatalf("command in extra root result = %+v", cmdRes)
+	}
+}
+
+func newTestPermissionEngineWithRoots(t *testing.T, workspace string, extra []string) (*PermissionEngine, permPaths) {
+	t.Helper()
+	dir := t.TempDir()
+	paths := permPaths{
+		admin:   filepath.Join(dir, "admin_settings.json"),
+		shared:  filepath.Join(dir, "shared-settings.json"),
+		project: filepath.Join(dir, "project-settings.json"),
+		global:  filepath.Join(dir, "global-settings.json"),
+	}
+	eng, err := NewPermissionEngine(workspace, PermissionEngineOptions{
+		AdminSettingsPath:   paths.admin,
+		SharedSettingsPath:  paths.shared,
+		ProjectSettingsPath: paths.project,
+		GlobalSettingsPath:  paths.global,
+		ExtraWorkspaceRoots: extra,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return eng, paths
+}
+
+func quoteJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gandhi-gravity/gandhi-gravity/packages/daemon"
 	"github.com/gandhi-gravity/gandhi-gravity/packages/vault"
@@ -27,7 +28,7 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --model <id>                    Model profile ID from models.json, or "auto" (default).
   -c, --continue                  Resume the most recent conversation in the local store.
   --conversation <id>             Continue an existing conversation by ID.
-  --output-format <fmt>           text (default) or json.
+  --output-format <fmt>           text (default), json, or stream-json (NDJSON events after the turn).
   --input-format <fmt>            text (default).
   --print-timeout <duration>      Timeout for the whole turn (e.g. 30s, 2m; 0 = none).
   --offline                       Block non-local providers (local runtimes only).
@@ -42,6 +43,11 @@ const usageText = `Usage: gg -p <prompt> [flags]
   --settings <json|path>          Ephemeral settings.json override (inline JSON object or file path).
   --project <id>                  Bind a new conversation to an existing project.
   --new-project                   Create a project for the current workspace and bind to it.
+  --agent <name>                  Bind the session to a custom agent persona (.md prompt).
+  --add-dir <path>                Mount an additional directory into the workspace boundary (repeatable).
+  --log-file <path>               Append a run summary line to this log file.
+  --no-server                     Force the embedded standalone process (default; accepted).
+  --server                        Attach to gg server (not implemented yet).
   --json-schema <schema>          Require the model reply to be JSON matching this schema.
   --disable-slash-commands        Pass leading "/" prompts literally (slash commands are not implemented yet).
   --dangerously-skip-permissions  Auto-approve Ask tool requests (Deny rules still apply).
@@ -56,11 +62,12 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
 
 	var prompt, model, conversation, outputFormat, inputFormat, shell, autoCompact, maxSpend string
-	var modeFlag, effort, settingsOverride, projectID, jsonSchema string
+	var modeFlag, effort, settingsOverride, projectID, jsonSchema, agentName, logFile string
+	var addDirs stringList
 	var timeout time.Duration
 	var contextSize int64
 	var thinkingBudget int
-	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv, newProject bool
+	var offline, disableSlash, skipPermissions, sandboxEnabled, continueConv, newProject, serverFlag, noServer bool
 	fs.StringVar(&prompt, "p", "", "")
 	fs.StringVar(&prompt, "print", "", "")
 	fs.StringVar(&prompt, "prompt", "", "")
@@ -84,6 +91,11 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.StringVar(&projectID, "project", "", "")
 	fs.BoolVar(&newProject, "new-project", false, "")
 	fs.StringVar(&jsonSchema, "json-schema", "", "")
+	fs.StringVar(&agentName, "agent", "", "")
+	fs.Var(&addDirs, "add-dir", "")
+	fs.StringVar(&logFile, "log-file", "", "")
+	fs.BoolVar(&serverFlag, "server", false, "")
+	fs.BoolVar(&noServer, "no-server", false, "")
 	fs.BoolVar(&disableSlash, "disable-slash-commands", false, "")
 	fs.BoolVar(&skipPermissions, "dangerously-skip-permissions", false, "")
 
@@ -106,10 +118,7 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		return 2
 	}
 	switch outputFormat {
-	case "text", "json":
-	case "stream-json":
-		fmt.Fprintln(stderr, "gg: --output-format stream-json is not implemented yet")
-		return 2
+	case "text", "json", "stream-json":
 	default:
 		fmt.Fprintf(stderr, "gg: invalid --output-format %q (want text or json)\n", outputFormat)
 		return 2
@@ -132,6 +141,22 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	}
 	if newProject && strings.TrimSpace(projectID) != "" {
 		fmt.Fprintln(stderr, "gg: --project and --new-project are mutually exclusive")
+		return 2
+	}
+	if serverFlag && noServer {
+		fmt.Fprintln(stderr, "gg: --server and --no-server are mutually exclusive")
+		return 2
+	}
+	if serverFlag {
+		fmt.Fprintln(stderr, "gg: --server (attach to gg server) is not implemented yet")
+		return 2
+	}
+	if strings.TrimSpace(agentName) != "" && !validAgentName(agentName) {
+		fmt.Fprintf(stderr, "gg: invalid --agent name %q (use letters, digits, hyphens, underscores)\n", agentName)
+		return 2
+	}
+	if strings.TrimSpace(logFile) != "" && (hasControl(logFile) || strings.ContainsRune(logFile, 0)) {
+		fmt.Fprintln(stderr, "gg: invalid --log-file path")
 		return 2
 	}
 	if effort != "" {
@@ -255,7 +280,12 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	if err != nil {
 		return fail(stderr, err)
 	}
-	perms, err := daemon.NewPermissionEngine(cwd, daemon.PermissionEngineOptions{Trust: trust})
+	extraRoots, err := resolveAddDirs(cwd, addDirs)
+	if err != nil {
+		fmt.Fprintf(stderr, "gg: %v\n", err)
+		return 2
+	}
+	perms, err := daemon.NewPermissionEngine(cwd, daemon.PermissionEngineOptions{Trust: trust, ExtraWorkspaceRoots: extraRoots})
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -265,6 +295,13 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	}
 	if restricted && outputFormat == "text" {
 		fmt.Fprintln(stderr, `gg: restricted mode: workspace is untrusted; workspace .agents rules are ignored (run "gg trust add" to trust)`)
+	}
+	var agentPrompt string
+	if strings.TrimSpace(agentName) != "" {
+		agentPrompt, err = loadAgentPrompt(cwd, strings.TrimSpace(agentName), !restricted)
+		if err != nil {
+			return fail(stderr, err)
+		}
 	}
 	var sandbox *daemon.Sandbox
 	sandboxKind := ""
@@ -308,12 +345,13 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 	}
 	tools, err := daemon.NewToolExecutor(daemon.ToolExecutorOptions{
-		Workspace:   cwd,
-		Permissions: perms,
-		Approver:    approver,
-		Shell:       shell,
-		Sandbox:     sandbox,
-		PlanOnly:    planOnly,
+		Workspace:           cwd,
+		Permissions:         perms,
+		Approver:            approver,
+		Shell:               shell,
+		Sandbox:             sandbox,
+		PlanOnly:            planOnly,
+		ExtraWorkspaceRoots: extraRoots,
 	})
 	if err != nil {
 		return fail(stderr, err)
@@ -336,10 +374,14 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 			return promptCompactionChoice(stdin, stderr, info)
 		}
 	}
-	systemPrompt := ""
-	if len(schema) > 0 {
-		systemPrompt = "Return a single JSON value that validates against this JSON Schema. Do not wrap it in Markdown fences:\n" + string(compactJSON(schema))
+	var promptParts []string
+	if agentPrompt != "" {
+		promptParts = append(promptParts, agentPrompt)
 	}
+	if len(schema) > 0 {
+		promptParts = append(promptParts, "Return a single JSON value that validates against this JSON Schema. Do not wrap it in Markdown fences:\n"+string(compactJSON(schema)))
+	}
+	systemPrompt := strings.Join(promptParts, "\n\n")
 	agent, err := daemon.NewAgent(daemon.AgentOptions{
 		Store:               store,
 		Models:              registry,
@@ -376,14 +418,41 @@ func Run(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) i
 	}
 	res, err := agent.RunTurn(ctx, turnIn)
 	if err != nil {
+		if logErr := appendRunLog(logFile, cwd, nil, err); logErr != nil {
+			fmt.Fprintf(stderr, "gg: log-file: %v\n", logErr)
+		}
 		return fail(stderr, err)
 	}
 	if len(schema) > 0 {
 		if err := validateInstance(schema, res.Text); err != nil {
+			if logErr := appendRunLog(logFile, cwd, &res, err); logErr != nil {
+				fmt.Fprintf(stderr, "gg: log-file: %v\n", logErr)
+			}
 			return fail(stderr, fmt.Errorf("model output does not match --json-schema: %w", err))
 		}
 	}
+	if logErr := appendRunLog(logFile, cwd, &res, nil); logErr != nil {
+		fmt.Fprintf(stderr, "gg: log-file: %v\n", logErr)
+	}
 
+	if outputFormat == "stream-json" {
+		initEvent := map[string]any{"type": "system", "subtype": "init", "conversationId": res.ConversationID, "model": res.ModelID, "provider": res.Provider, "auto": res.Auto}
+		if restricted {
+			initEvent["restrictedMode"] = true
+		}
+		if sandboxKind != "" {
+			initEvent["sandbox"] = sandboxKind
+		}
+		resultEvent := map[string]any{"type": "result", "subtype": "success", "result": jsonOutput{TurnResult: res, RestrictedMode: restricted, Sandbox: sandboxKind}}
+		for _, ev := range []any{initEvent, resultEvent} {
+			data, err := json.Marshal(ev)
+			if err != nil {
+				return fail(stderr, err)
+			}
+			fmt.Fprintln(stdout, string(data))
+		}
+		return 0
+	}
 	if outputFormat == "json" {
 		out := jsonOutput{TurnResult: res, RestrictedMode: restricted, Sandbox: sandboxKind}
 		data, err := json.MarshalIndent(out, "", "  ")
@@ -564,6 +633,122 @@ func resolveSpendCaps(s daemon.CLISettings, maxSpend string, stderr io.Writer) (
 		return daemon.SpendCaps{}, 2
 	}
 	return caps, 0
+}
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func resolveAddDirs(cwd string, raw []string) ([]string, error) {
+	roots := make([]string, 0, len(raw))
+	for _, d := range raw {
+		d = strings.TrimSpace(d)
+		if d == "" || strings.ContainsRune(d, 0) {
+			return nil, fmt.Errorf("--add-dir requires a non-empty path")
+		}
+		if !filepath.IsAbs(d) {
+			d = filepath.Join(cwd, d)
+		}
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			return nil, fmt.Errorf("--add-dir %q: %v", d, err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("--add-dir %q: not an existing directory", abs)
+		}
+		roots = append(roots, abs)
+	}
+	return roots, nil
+}
+
+func validAgentName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+const maxAgentPromptBytes = 64 << 10
+
+// loadAgentPrompt reads a custom agent persona from <workspace>/.agents/agents/<name>.md
+// (only when the workspace is trusted) or ~/.gandhi-gravity/config/agents/<name>.md.
+func loadAgentPrompt(cwd, name string, workspaceTrusted bool) (string, error) {
+	var candidates []string
+	if workspaceTrusted {
+		candidates = append(candidates, filepath.Join(cwd, ".agents", "agents", name+".md"))
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	candidates = append(candidates, filepath.Join(home, ".gandhi-gravity", "config", "agents", name+".md"))
+	for _, path := range candidates {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", err
+		}
+		if len(raw) > maxAgentPromptBytes {
+			return "", fmt.Errorf("agent %q prompt exceeds %d bytes", name, maxAgentPromptBytes)
+		}
+		text := strings.TrimSpace(string(raw))
+		if text == "" {
+			return "", fmt.Errorf("agent %q prompt is empty", name)
+		}
+		if !utf8.ValidString(text) {
+			return "", fmt.Errorf("agent %q prompt is not valid UTF-8", name)
+		}
+		return text, nil
+	}
+	return "", fmt.Errorf("agent %q not found (checked workspace .agents/agents and global config/agents)", name)
+}
+
+// appendRunLog appends one summary line to --log-file (no prompt or secrets).
+func appendRunLog(logFile, cwd string, res *daemon.TurnResult, runErr error) error {
+	if strings.TrimSpace(logFile) == "" {
+		return nil
+	}
+	path := strings.TrimSpace(logFile)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cwd, path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ts := time.Now().UTC().Format(time.RFC3339)
+	if runErr != nil {
+		_, err = fmt.Fprintf(f, "%s ERROR %v\n", ts, runErr)
+		return err
+	}
+	_, err = fmt.Fprintf(f, "%s OK model=%s conversation=%s cost=%.6f tokens=%d/%d\n", ts, res.ModelID, res.ConversationID, res.CostUSD, res.Usage.InputTokens, res.Usage.OutputTokens)
+	return err
 }
 
 func fail(stderr io.Writer, err error) int {

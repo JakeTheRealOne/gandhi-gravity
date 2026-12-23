@@ -48,6 +48,10 @@ type PermissionEngineOptions struct {
 	// the workspace is untrusted, the workspace project/shared rule files are
 	// not loaded at all. Nil preserves trusted behavior for library callers.
 	Trust *WorkspaceTrust
+	// ExtraWorkspaceRoots are additional directories mounted into the allowed
+	// workspace boundary by --add-dir. Relative file rules also match inside
+	// these roots.
+	ExtraWorkspaceRoots []string
 }
 
 // PermissionEngine evaluates action(target) rules from admin_settings.json
@@ -56,6 +60,7 @@ type PermissionEngineOptions struct {
 // apply without re-initializing.
 type PermissionEngine struct {
 	workspace   string
+	extraRoots  []string
 	adminPath   string
 	sharedPath  string
 	projectPath string
@@ -116,8 +121,25 @@ func NewPermissionEngine(workspaceRoot string, opts PermissionEngineOptions) (*P
 	if sharedPath == "" {
 		sharedPath = filepath.Join(resolved, ".agents", "shared-settings.json")
 	}
+	var extraRoots []string
+	for _, raw := range opts.ExtraWorkspaceRoots {
+		r := strings.TrimSpace(raw)
+		if r == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(r)
+		if err != nil {
+			return nil, fmt.Errorf("permissions: resolve extra root: %w", err)
+		}
+		canonical, err := fileMatchPath(resolveSymlinksBestEffort(absRoot))
+		if err != nil {
+			return nil, err
+		}
+		extraRoots = append(extraRoots, canonical)
+	}
 	return &PermissionEngine{
 		workspace:   resolved,
+		extraRoots:  extraRoots,
 		adminPath:   adminPath,
 		sharedPath:  sharedPath,
 		projectPath: projectPath,
@@ -384,7 +406,22 @@ func (e *PermissionEngine) evaluateFile(action, target string, rules []permissio
 		if err != nil {
 			return false, err
 		}
-		return pathGlobMatch(pattern, canonicalTarget), nil
+		if pathGlobMatch(pattern, canonicalTarget) {
+			return true, nil
+		}
+		// Relative rules also match inside mounted --add-dir roots.
+		if !filepath.IsAbs(strings.TrimSpace(r.Target)) {
+			for _, root := range e.extraRoots {
+				candidate, err := fileMatchPath(filepath.Join(filepath.FromSlash(root), filepath.FromSlash(strings.TrimSpace(r.Target))))
+				if err != nil {
+					continue
+				}
+				if pathGlobMatch(candidate, canonicalTarget) {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
 	})
 	if err != nil {
 		return Decision{}, err
